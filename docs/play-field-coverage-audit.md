@@ -33,7 +33,7 @@ The worker requests fields `1,11,14,20,49,52,58,69,79,80,96,97,101,119,141,146`.
 | Update date | Field 146 | `game_details.updated_date`, `updated_source` |
 | Original release or marked update fallback | Field 11, else verified field 146 under approved fallback policy | `games.store_release_ts`, canonical `release_ts`/`release_basis` |
 | Live/removed status | Verified listing vs explicit RPC not-found; not inference from discovery absence | `games.availability` and observation clocks/source |
-| Description | Intentionally excluded from worker | Existing site refresh owns `game_details.description` |
+| Description | Full text from field 73 when available | Workers and site refresh share `game_details.description` and the Play detail timestamp |
 
 ## Displayed fields still owned by site refresh
 

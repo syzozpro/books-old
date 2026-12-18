@@ -27,6 +27,20 @@ class ArtifactJournalTests(unittest.TestCase):
     def submit(self, **fields):
         return self.call('submit', batch=42, lease_token='a'*64, records={}, **fields)
 
+    def test_play_description_survives_journal_export(self):
+        from catalog_pipeline.play import parse_response
+        from test_play_database_contract import fixture, response, PACKAGE, NOW
+        data = fixture()
+        data[1][2][72] = [[None, '🎮 Play<br>Match &amp; win']]
+        records, errors = parse_response(response(data), [PACKAGE], NOW)
+        self.assertFalse(errors)
+        self.call('claim')
+        self.call('submit', batch=42, lease_token='a'*64, records=records)
+        path = self.path.with_name('commands.jsonl')
+        self.rpc.export(path, 0)
+        payload = json.loads(path.read_text())['request']
+        self.assertEqual(payload['records'][PACKAGE]['play']['description'], '🎮 Play\nMatch & win')
+
     def test_interruption_reclaims_fetch_but_not_staged_result(self):
         self.assertEqual(self.call('claim')['batch'],42)
         self.rpc.close()

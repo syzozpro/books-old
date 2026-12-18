@@ -28,7 +28,7 @@ Each provider cycle covers a bounded snapshot of all existing provider game IDs,
 | Price/free/ads/IAP | Verified published values only | Published price/free and supported flags only |
 | Version/size/requirements | Update only fields actually provided; no invented APK values | Update available version/size/platform metadata |
 | Tags/engine/achievements | Preserve unsupported fields | Update supported tags, engine metadata and achievements |
-| Description | Excluded from worker payload; existing site refresh owns it | Current store details, preserving description if unavailable |
+| Description | Full text from field 73 when available. Missing text preserves saved content and allows website refresh. | Current store details, preserving description if unavailable |
 | Availability | Explicit verified not-found; transient fetch failure never removes a game | Explicit availability observations; discovery absence alone never removes a game |
 | Rankings | Not applicable | Complete wishlists/new releases/sales snapshots, retaining previous list on incomplete collection |
 

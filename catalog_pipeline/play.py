@@ -1,5 +1,6 @@
-"""Verified Play listing patches; descriptions remain owned by the website."""
+"""Verified Play listing patches for discovery and catalog refresh."""
 import datetime as dt
+import html
 import json
 import ipaddress
 import math
@@ -8,8 +9,22 @@ from urllib.parse import urlencode, urlsplit
 
 PACKAGE = re.compile(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+")
 GAME = re.compile(r"GAME_[A-Z]+(?:_[A-Z]+)*")
-# Same listing fields used by discovery, excluding full/short descriptions.
-FIELDS = (1, 11, 14, 20, 49, 52, 58, 69, 70, 79, 80, 96, 97, 101, 119, 141, 146)
+# Field 73 is the full Play listing text, also used by the site detail reader.
+FIELDS = (1, 11, 14, 20, 49, 52, 58, 69, 70, 73, 79, 80, 96, 97, 101, 119, 141, 146)
+MAX_DESCRIPTION_BYTES = 32_768
+
+
+def description_text(raw):
+    """An absent or unusable optional field must leave the saved text alone."""
+    if not isinstance(raw, str) or not raw or len(raw) > 131_072:
+        return None
+    text = re.sub(r'<br\s*/?>', '\n', raw, flags=re.I)
+    text = html.unescape(re.sub(r'</?[a-zA-Z][^<>]*>', '', text)).strip()
+    if not text or '\x00' in text or re.search(r'[\ud800-\udfff]', text):
+        return None
+    if len(text.encode('utf-8')) <= MAX_DESCRIPTION_BYTES:
+        return text
+    return None
 
 
 class NonGameListing(ValueError):
@@ -229,6 +244,12 @@ def listing_record(data, package, checked_at, *, existing=False):
             raise ValueError('Invalid update date')
         metadata['update_date'] = dt.datetime.fromtimestamp(updated, dt.timezone.utc).isoformat()
     play = {'package': package, 'checked_at': checked_at, 'source': 'Google Play · US'}
+    try:
+        description = description_text(field(73, 0, 1))
+    except ValueError:
+        description = None
+    if description:
+        play['description'] = description
     try:
         contacts = contact_record(field(70))
     except ValueError:

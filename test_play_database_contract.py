@@ -276,11 +276,35 @@ class PlayDatabaseContractTests(unittest.TestCase):
         data[1][2] = [{str(i + 1): v for i, v in enumerate(values) if v is not None}]
         self.assertEqual(listing_record(data, PACKAGE, NOW)['play']['rating_count'], 47)
 
-    def test_request_excludes_descriptions_and_checks_bounds(self):
+    def test_full_description_on_discovery_and_refresh(self):
+        for discovery in (True, False):
+            for compact in (True, False):
+                with self.subTest(discovery=discovery, compact=compact):
+                    data = fixture()
+                    values = data[1][2]
+                    values[72] = [[None, ' <b>Play &amp; win</b><BR />🎯 Puzzle<br>مرحبا ']]
+                    if compact:
+                        data[1][2] = [{str(i+1): v for i, v in enumerate(values) if v is not None}]
+                    records, errors = parse_response(response(data), [PACKAGE], NOW, discovery=discovery)
+                    self.assertFalse(errors)
+                    self.assertEqual(records[PACKAGE]['play']['description'], 'Play & win\n🎯 Puzzle\nمرحبا')
+                    self.assertNotIn('description_short', records[PACKAGE]['metadata'])
+
+    def test_optional_description_never_erases_or_blocks_other_fields(self):
+        for value in (None, '', '<br> &nbsp; ', 42, {'bad': 1}, '\0', '\ud800', '🎲' * 8193):
+            data = fixture()
+            data[1][2][72] = [[None, value]]
+            records, errors = parse_response(response(data), [PACKAGE], NOW)
+            self.assertFalse(errors)
+            self.assertNotIn('description', records[PACKAGE]['play'])
+            self.assertEqual(records[PACKAGE]['play']['install_count'], 123)
+
+    def test_request_includes_full_description_and_checks_bounds(self):
         wire = json.loads(parse_qs(request_body([PACKAGE]).decode())['f.req'][0])
         args = json.loads(wire[0][0][1])
         self.assertEqual(args[2][0], list(FIELDS))
-        self.assertFalse({73, 74} & set(FIELDS))
+        self.assertIn(73, FIELDS)
+        self.assertNotIn(74, FIELDS)
         for packages in ([], [PACKAGE, PACKAGE], ['invalid'], ['com.game.'+str(i) for i in range(51)]):
             with self.assertRaises(ValueError): request_body(packages)
 

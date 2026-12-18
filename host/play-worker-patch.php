@@ -3,11 +3,11 @@ declare(strict_types=1);
 require_once __DIR__.'/mobile-write.php';
 require_once __DIR__.'/play-contacts.php';
 require_once __DIR__.'/appstorespy-checks.php';
-/** Worker listing fields deliberately do not assert description freshness. */
+/** Both older sparse workers and workers with full Play text are supported. */
 function v2_validate_play_worker_patch(array $a,string $package):void {
  if(($a['package']??null)!==$package||!is_int($a['checked_at']??null)||$a['checked_at']<1||$a['checked_at']>time()+300)throw new InvalidArgumentException('Invalid worker Play observation');
- if(array_key_exists('description',$a))throw new InvalidArgumentException('Play descriptions are refreshed by the website');
- $allowed=['package','checked_at','source','install_count','install_floor','install_display','rating','rating_count','release_ts','release_source','release_fallback_ts','release_date','category','publisher_url','screenshots','video','header_image','contacts','appstorespy_check'];
+ if(isset($a['description'])&&(!is_string($a['description'])||strlen($a['description'])>32768||str_contains($a['description'],"\0")||!preg_match('//u',$a['description'])))throw new InvalidArgumentException('Invalid Play description');
+ $allowed=['package','checked_at','source','description','install_count','install_floor','install_display','rating','rating_count','release_ts','release_source','release_fallback_ts','release_date','category','publisher_url','screenshots','video','header_image','contacts','appstorespy_check'];
  if(array_diff(array_keys($a),$allowed))throw new InvalidArgumentException('Unknown worker Play field');
  if(isset($a['appstorespy_check'])){
   if(!is_array($a['appstorespy_check'])||isset($a['appstorespy_check']['release']))throw new InvalidArgumentException('Invalid worker preferred-source check');
@@ -31,8 +31,14 @@ function v2_save_play_worker_patch(int $id,array $a,bool $catalogApplied):int {
  if(!$catalogApplied)return $contactsSaved;
  $q=$d->prepare("SELECT checked_at FROM store_details WHERE game_id=? AND source='play'");$q->execute([$id]);$siteClock=$q->fetchColumn();
  if($siteClock!==false&&(int)$siteClock>=(int)$a['checked_at'])return $contactsSaved;
- // A null detail clock keeps on-demand description fetching due for new games.
+ // Only a full description advances the Play detail clock. Sparse updates
+ // still allow on-demand fetching and cannot erase a previous observation.
  $d->prepare("INSERT IGNORE INTO store_details(game_id,source,checked_at) VALUES(?,'play',NULL)")->execute([$id]);
+ $description=$a['description']??'';
+ if(preg_match('/\S/u',$description)){
+  $d->prepare("UPDATE game_details g JOIN store_details s ON s.game_id=g.game_id AND s.source='play'
+               SET g.description=?,s.checked_at=? WHERE g.game_id=?")->execute([$description,$a['checked_at'],$id]);
+ }
  $d->prepare('INSERT IGNORE INTO play_details(game_id,listing_only) VALUES(?,1)')->execute([$id]);
  $patch=array_intersect_key($a,array_flip(['publisher_url','install_display','category','source']));
  if($patch){$set=implode(',',array_map(fn($key)=>'`'.$key.'`=?',array_keys($patch)));$d->prepare('UPDATE play_details SET '.$set.' WHERE game_id=?')->execute([...array_values($patch),$id]);}

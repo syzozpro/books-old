@@ -34,7 +34,32 @@ try{
  $foreign=$partial;$foreign['play']['checked_at']=$now-9;$foreign['play']['rating']=4.7;$foreign['play']['rating_count']=29;$foreign['play']['source']='Google Play · GB';$foreign['storefront']='GB';$foreign['country_availability']=['schema'=>1,'package'=>$package,'version'=>$config['source_version'],'markets'=>['GB'=>['state'=>'live','checked_at'=>$now-9]]];
  v2_apply_play_catalog_batch([$package=>$foreign],null,true);$scope=$d->prepare('SELECT rating_scope FROM game_metrics WHERE game_id=?');$scope->execute([$id]);check($scope->fetchColumn()==='GB','Foreign rating mislabeled US');
  $sparse=v2_update_play_metrics($id,['checked_at'=>$now-8,'rating_scope'=>'IN','rating_count'=>1000]);check(!in_array('rating_count',$sparse['applied'],true),'Mixed foreign count with old score');
- $bad=$make($now-5);$bad['play']['description']='Must not write';try{v2_apply_play_catalog_batch([$package=>$bad],null,true);throw new RuntimeException('Worker description accepted');}catch(InvalidArgumentException $expected){}
+ $bad=$make($now-5);$bad['play']['description']=['invalid'];try{v2_apply_play_catalog_batch([$package=>$bad],null,true);throw new RuntimeException('Malformed worker description accepted');}catch(InvalidArgumentException $expected){}
+ // A second synthetic game exercises full-text discovery and refresh in this rollback.
+ $pkg=$package.'.full';$full=$make($now-100);
+ $full['metadata']['package_name']=$full['play']['package']=$pkg;
+ $full['play']['description']="Play & win\n🎯 مرحبا";
+ v2_apply_update_payload(['schema'=>1,'kind'=>'google_play','details_mode'=>'worker_patch','records'=>[$pkg=>$full]]);
+ $find=$d->prepare('SELECT id FROM games WHERE package=?');$find->execute([$pkg]);$fid=(int)$find->fetchColumn();
+ check(getRow($d,$fid)['description']===$full['play']['description'],'Full text missing on discovery');
+ $full['play']['description']='Updated worker text';$full['play']['checked_at']=$now-90;
+ v2_apply_play_catalog_batch([$pkg=>$full],null,true);
+ check(getRow($d,$fid)['description']==='Updated worker text','Full text missing on refresh');
+ $stale=$site;$stale['package']=$pkg;$stale['checked_at']=$now-95;
+ v2_save_play($fid,$stale,null,true);
+ check(getRow($d,$fid)['description']==='Updated worker text','Late site response replaced worker text');
+ unset($full['play']['description']);
+ foreach(['absent',null,''," \n "] as $i=>$text){
+  $full['play']['checked_at']=$now-80+$i;
+  if($i)$full['play']['description']=$text;
+  v2_apply_play_catalog_batch([$pkg=>$full],null,true);
+  check(getRow($d,$fid)['description']==='Updated worker text','Sparse patch erased worker text');
+ }
+ check((int)v2_detail($pkg)['play']['checked_at']===$now-90,'Sparse patch advanced description freshness');
+ $stale['checked_at']=$now-10;$stale['description']='Newer website text';v2_save_play($fid,$stale,null,true);
+ $full['play']['checked_at']=$now-20;$full['play']['description']='Late worker text';
+ v2_apply_play_catalog_batch([$pkg=>$full],null,true);
+ check(getRow($d,$fid)['description']==='Newer website text','Late worker replaced newer website text');
  $preferred=$make($now-3);$preferred['play']+=['release_source'=>'appstorespy','appstorespy_check'=>['state'=>'found','reason'=>'released','checked_at'=>$now-3]];$preferred['play']['release_ts']=1541030400;
  v2_apply_play_catalog_batch([$package=>$preferred],null,true);
  $g=getRow($d,$id);$detail=v2_detail($package);
