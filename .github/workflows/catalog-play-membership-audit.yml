@@ -15,17 +15,55 @@ permissions:
 concurrency:
   group: catalog-play-membership-audit
   cancel-in-progress: false
+env:
+  AUDIT_SNAPSHOTS: ${{ inputs.snapshots }}
+  AUDIT_PACKAGES: ${{ inputs.packages }}
+  AUDIT_WORKERS: '60'
+  PLAY_REQUEST_PARALLELISM: '50'
 jobs:
-  audit:
+  workers:
+    name: Google Play audit ${{ matrix.worker }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 60
+      matrix:
+        worker: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Locate exact packages without writing to the catalog
+      - name: Check assigned sitemap files
         env:
-          AUDIT_SNAPSHOTS: ${{ inputs.snapshots }}
-          AUDIT_PACKAGES: ${{ inputs.packages }}
+          WORKER_SLOT: ${{ matrix.worker }}
+        run: python -m catalog_pipeline.sitemap_audit
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && hashFiles('part-*.json') != '' }}
+        with:
+          name: sitemap-part-${{ matrix.worker }}
+          path: part-${{ matrix.worker }}.json
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+  report:
+    needs: workers
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sitemap-part-*
+          merge-multiple: true
+      - name: Verify every partition and report package membership
         run: python -m catalog_pipeline.sitemap_audit

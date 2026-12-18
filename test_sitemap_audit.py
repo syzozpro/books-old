@@ -1,8 +1,35 @@
 import unittest
-from catalog_pipeline.sitemap_audit import audit
+from catalog_pipeline.sitemap_audit import audit, combine
 
 
 class MembershipAuditTests(unittest.TestCase):
+    def test_disjoint_slots_and_evidence(self):
+        args=('2026-12-17_1797566543',127,['com.example.target','com.example.missing'])
+        def fetch(url,**kwargs):
+            return (['com.example.target'] if '-00060-' in url else []),{}
+        parts=[audit(*args,workers=60,slot=i,fetch=fetch) for i in range(60)]
+        self.assertEqual(set(parts[0]['hashes']),{'0','60','120'})
+        result=combine(*args,60,parts)
+        self.assertEqual(result['checked_pages'],127)
+        self.assertEqual(result['found']['com.example.target']['page'],60)
+        self.assertEqual(result['absent'],['com.example.missing'])
+        self.assertTrue(result['page_set_sha256'])
+        with self.assertRaises(ValueError):combine(*args,60,parts[:-1])
+        with self.assertRaises(ValueError):combine(*args,60,parts[::-1])
+        parts[0]['hashes'].pop('120')
+        with self.assertRaises(ValueError):combine(*args,60,parts)
+
+    def test_incomplete_worker_prevents_absence(self):
+        args=('2026-12-17_1797566543',5,['com.example.missing'])
+        def fetch(url,**kwargs):
+            if '-00003-' in url:raise OSError()
+            return [],{}
+        parts=[audit(*args,workers=2,slot=i,fetch=fetch) for i in range(2)]
+        result=combine(*args,2,parts)
+        self.assertEqual(result['absent'],[])
+        self.assertEqual(result['unresolved'],args[2])
+        self.assertIsNone(result['page_set_sha256'])
+
     def test_absence_requires_every_page_successfully_checked(self):
         result=audit('2026-12-02_1796241521',3,['com.example.target'],2,fetch=lambda *a,**k:(['com.example.other'],{}))
         self.assertTrue(result['all_pages_checked']);self.assertEqual(result['absent'],['com.example.target'])
