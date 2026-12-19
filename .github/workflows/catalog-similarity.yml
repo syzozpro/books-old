@@ -1,0 +1,113 @@
+name: Catalog similarity
+run-name: Similarity ${{ inputs.build }}
+
+"on":
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Build ID (32 lowercase hexadecimal digits)
+        required: true
+        type: string
+      parts:
+        description: Number of encrypted input assets
+        required: true
+        type: number
+      digest:
+        description: SHA-256 of the encrypted manifest (64 hexadecimal digits)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BUILD: ${{ inputs.build }}
+  PARTS: ${{ inputs.parts }}
+  DIGEST: ${{ inputs.digest }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate dispatch inputs
+        shell: bash
+        run: |
+          export LC_ALL=C
+          [[ "$BUILD" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::Invalid build ID"; exit 1; }
+          [[ "$PARTS" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Expected a positive input asset count"; exit 1; }
+          [[ "$DIGEST" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::Invalid SHA-256 digest"; exit 1; }
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: mbstring
+          coverage: none
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Set up g++ with OpenMP, zstd and Python cryptography
+        run: |
+          if ! command -v zstd || ! g++ -fopenmp -include omp.h -x c++ - -o /dev/null <<<'int main() { return omp_get_max_threads(); }'; then
+            sudo apt-get update
+            sudo apt-get install -y g++ zstd
+          fi
+          python3 -m pip install --no-cache-dir cryptography==46.0.7
+      - name: Download and normalize encrypted input
+        env:
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m catalog_similarity.run prepare
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ready
+          path: ready.bin
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  workers:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 60
+      matrix:
+        worker: [
+          0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+          10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+          20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+          30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+          40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+          50, 51, 52, 53, 54, 55, 56, 57, 58, 59
+        ]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Set up g++ with OpenMP, zstd and Python cryptography
+        run: |
+          if ! command -v zstd || ! g++ -fopenmp -include omp.h -x c++ - -o /dev/null <<<'int main() { return omp_get_max_threads(); }'; then
+            sudo apt-get update
+            sudo apt-get install -y g++ zstd
+          fi
+          python3 -m pip install --no-cache-dir cryptography==46.0.7
+      - uses: actions/download-artifact@v4
+        with:
+          name: ready
+      - name: Compute encrypted partition
+        env:
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python3 -m catalog_similarity.run worker ${{ matrix.worker }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.worker }}
+          path: part-${{ matrix.worker }}.bin
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
