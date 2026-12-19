@@ -19,7 +19,12 @@ DIRECTORY = Path('prepared-play')
 def _collect(snapshot, count):
     # Keep references to the clean Google IDs, never a second copy of the XML.
     pages, known, stats = [], set(), {}
-    for number, ids in iter_google(snapshot, count, int(os.environ.get('PLAY_REQUEST_PARALLELISM', '50'))):
+    if 'PLAY_SNAPSHOT' in os.environ:
+        from .play_inputs import read_inputs
+        google = read_inputs(snapshot, count)
+    else:
+        google = iter_google(snapshot, count, int(os.environ.get('PLAY_REQUEST_PARALLELISM', '50')))
+    for number, ids in google:
         if number != len(pages):
             raise ValueError('Missing or repeated Google Play sitemap')
         pages.append(ids)

@@ -116,8 +116,22 @@ def _download(opener, url):
         return result
 
 
-def iter_appsxray():
+def appsxray_tasks():
+    """Discover the current child URLs once, before assigning independent subtrees."""
     roots = os.environ.get('APPSXRAY_SITEMAP_ROOTS', '').split() or DEFAULT_ROOTS
+    tasks = {}
+    opener = build_opener(_NoRedirect)
+    for number, root in enumerate(dict.fromkeys(roots)):
+        if number:
+            time.sleep(1)
+        children, packages = _download(opener, _validate_url(root))
+        tasks.update(dict.fromkeys(children if children else [root]))
+    return list(tasks)
+
+
+def iter_appsxray(roots=None):
+    if roots is None:
+        roots = os.environ.get('APPSXRAY_SITEMAP_ROOTS', '').split() or DEFAULT_ROOTS
     queue = deque(_validate_url(url) for url in roots)
     seen = set()
     opener = build_opener(_NoRedirect)
@@ -139,10 +153,16 @@ def iter_appsxray():
 
 
 SOURCES = {'appsxray': iter_appsxray}
+TASKS = {'appsxray': appsxray_tasks}
 
 
 def iter_supplemental():
     """Yield (source, page label, valid IDs) in publication order, retaining duplicates."""
+    if 'PLAY_SNAPSHOT' in os.environ:
+        from .play_inputs import read_supplemental
+        yield from read_supplemental()
     for name, pages in SOURCES.items():
+        if 'PLAY_SNAPSHOT' in os.environ and name in TASKS:
+            continue
         for label, packages in pages():
             yield name, label, packages

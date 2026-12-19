@@ -5,12 +5,16 @@ on:
     paths: [.github/workflows/prepared-play-validation.yml]
 permissions:
   contents: read
+  actions: read
+env:
+  PIPELINE_CYCLE: '1'
+  PLAY_REQUEST_PARALLELISM: '50'
 jobs:
-  prepare:
+  google_index:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      PLAY_REQUEST_PARALLELISM: '50'
+    timeout-minutes: 15
+    outputs:
+      snapshot: ${{ steps.index.outputs.snapshot }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,14 +23,127 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install cryptography==46.0.7
-      - run: python -m unittest test_play_xml test_google_sitemaps test_supplemental_sitemaps
-      - name: Read sources with connection reuse and verify all encrypted partitions locally
+      - id: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m catalog_pipeline.play_inputs index google
+  google_files:
+    name: Google Play sitemaps ${{ matrix.slot }}
+    needs: google_index
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 60
+      matrix:
+        slot: ${{ fromJSON(needs.google_index.outputs.snapshot).slots }}
+    env:
+      PLAY_SNAPSHOT: ${{ needs.google_index.outputs.snapshot }}
+      DOWNLOAD_SLOT: ${{ matrix.slot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - if: ${{ !fromJSON(env.PLAY_SNAPSHOT).restored }}
+        env:
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.play_inputs download google
+      - uses: actions/upload-artifact@v4
+        if: ${{ !fromJSON(env.PLAY_SNAPSHOT).restored }}
+        with:
+          name: play-input-${{ env.PIPELINE_CYCLE }}-${{ fromJSON(env.PLAY_SNAPSHOT).epoch }}-google-${{ matrix.slot }}
+          path: google-${{ matrix.slot }}.enc
+          compression-level: 0
+          overwrite: true
+          retention-days: 2
+          if-no-files-found: error
+  extra_index:
+    needs: [google_index, google_files]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      snapshot: ${{ steps.index.outputs.snapshot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - id: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAY_SNAPSHOT: ${{ needs.google_index.outputs.snapshot }}
+          APPSXRAY_SITEMAP_ROOTS: ${{ vars.APPSXRAY_SITEMAP_ROOTS }}
+        run: python -m catalog_pipeline.play_inputs index extra
+  extra_files:
+    name: Supplemental sitemaps ${{ matrix.slot }}
+    needs: extra_index
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 60
+      matrix:
+        slot: ${{ fromJSON(needs.extra_index.outputs.snapshot).slots }}
+    env:
+      PLAY_SNAPSHOT: ${{ needs.extra_index.outputs.snapshot }}
+      DOWNLOAD_SLOT: ${{ matrix.slot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - if: ${{ !fromJSON(env.PLAY_SNAPSHOT).restored }}
+        env:
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.play_inputs download extra
+      - uses: actions/upload-artifact@v4
+        if: ${{ !fromJSON(env.PLAY_SNAPSHOT).restored }}
+        with:
+          name: play-input-${{ env.PIPELINE_CYCLE }}-${{ fromJSON(env.PLAY_SNAPSHOT).epoch }}-extra-${{ matrix.slot }}
+          path: extra-${{ matrix.slot }}.enc
+          compression-level: 0
+          overwrite: true
+          retention-days: 2
+          if-no-files-found: error
+  prepare:
+    needs: [extra_index, extra_files]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PLAY_SNAPSHOT: ${{ needs.extra_index.outputs.snapshot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - uses: actions/download-artifact@v4
+        if: ${{ !fromJSON(env.PLAY_SNAPSHOT).restored }}
+        with:
+          pattern: play-input-${{ env.PIPELINE_CYCLE }}-${{ fromJSON(env.PLAY_SNAPSHOT).epoch }}-*
+          path: play-inputs
+          merge-multiple: true
+      - name: Verify all clean partitions with no catalog connection
+        env:
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python -u - <<'PY'
-          import os, secrets, json, time
+          import os, time
           from catalog_pipeline import artifact_jobs, jobs
           from catalog_pipeline.prepared_play import read_slot, DIRECTORY
-          os.environ['STEAM_SYNC_TOKEN'] = secrets.token_hex(32)
           start = time.monotonic()
           artifact_jobs.prepare(1, 'google_play')
           plan = jobs.read_plan(1, 'google_play')

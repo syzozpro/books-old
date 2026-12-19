@@ -61,7 +61,12 @@ def prepare(cycle,provider):
     import steam_rankings
     deadline=time.monotonic()+1500
     if provider=='google_play':
-        snapshot,pages=manifest();discovery={'snapshot':snapshot,'pages':pages}
+        if 'PLAY_SNAPSHOT' in os.environ:
+            from .play_inputs import snapshot_info
+            snapshot,pages,_=snapshot_info()
+        else:
+            snapshot,pages=manifest()
+        discovery={'snapshot':snapshot,'pages':pages}
     else:
         _,total=query_page(0)
         discovery={'total':total,'page_size':100,'pages':(total+99)//100}

@@ -43,7 +43,7 @@ def retry_delay(error):
         return 0
 
 
-def get(url, parser, missing_ok=False, deadline=None, *, opener=None):
+def get(url, parser, missing_ok=False, deadline=None):
     def remaining():
         left = 30 if deadline is None else deadline - time.monotonic()
         if left <= 0:
@@ -57,7 +57,7 @@ def get(url, parser, missing_ok=False, deadline=None, *, opener=None):
 
     for attempt in range(4):
         try:
-            with (opener or urlopen)(url, timeout=remaining()) as response:
+            with urlopen(url, timeout=remaining()) as response:
                 result = parser(response)
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("Provider download deadline reached")
@@ -132,7 +132,7 @@ def packages(response):
     return sorted(ids)
 
 
-def sitemap(url, previous=None, now=None, deadline=None, *, opener=None):
+def sitemap(url, previous=None, now=None, deadline=None):
     """Validate saved files cheaply; force a full content check at least weekly."""
     previous = previous or {}
     now = int(time.time()) if now is None else now
@@ -153,7 +153,7 @@ def sitemap(url, previous=None, now=None, deadline=None, *, opener=None):
         return (None if state["packages_sha256"] == previous.get("packages_sha256") else ids), state
 
     try:
-        return get(Request(url, headers=headers), read, deadline=deadline, opener=opener)
+        return get(Request(url, headers=headers), read, deadline=deadline)
     except HTTPError as error:
         if error.code != 304 or not headers:
             raise
