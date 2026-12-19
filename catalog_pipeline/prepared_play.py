@@ -2,6 +2,7 @@
 from collections import Counter
 from contextlib import ExitStack
 import hashlib
+from itertools import groupby
 import os
 from pathlib import Path
 import tempfile
@@ -37,28 +38,40 @@ def _collect(snapshot, count):
     print(wire(stats), flush=True)
     # A later source cannot displace an ID from Google or any earlier source.
     extra = set()
-    for source, label, ids in iter_supplemental():
-        totals = stats.setdefault(source, Counter())
-        totals['files'] += 1
-        totals['entries'] += len(ids)
-        additions = []
-        for package in ids:
-            if package in known:
-                totals['on_google'] += 1
-            elif package in extra:
-                totals['duplicate'] += 1
-            else:
-                extra.add(package)
-                additions.append(package)
-        added = len(additions)
-        # Keep the source boundary and the original Google page numbers.
-        # A short remainder becomes its own file, never mixed with the next source.
-        additions.sort()
-        for start in range(0, added, 50):
-            pages.append(additions[start:start + 50])
-        totals['added'] += added
-        print(wire(dict(phase='supplemental', source=source, file=label,
-                        entries=len(ids), added=added, totals=totals)), flush=True)
+    # Distributed inputs arrive in registration order. Only commit a source
+    # after every one of its files has been accounted for.
+    for source, rows in groupby(iter_supplemental(), key=lambda row: row[0]):
+        totals = Counter()
+        pending, new_pages = set(), []
+        for _, label, ids in rows:
+            if ids is None:
+                stats[source] = dict(skipped=True, reason=label, added=0)
+                print(f'::warning::Discarded {source} results for this run ({label}).', flush=True)
+                break
+            totals['files'] += 1
+            totals['entries'] += len(ids)
+            additions = []
+            for package in ids:
+                if package in known:
+                    totals['on_google'] += 1
+                elif package in extra or package in pending:
+                    totals['duplicate'] += 1
+                else:
+                    pending.add(package)
+                    additions.append(package)
+            added = len(additions)
+            # Keep the source boundary and the original Google page numbers.
+            # A short remainder becomes its own file, never mixed with the next source.
+            additions.sort()
+            for start in range(0, added, 50):
+                new_pages.append(additions[start:start + 50])
+            totals['added'] += added
+            print(wire(dict(phase='supplemental', source=source, file=label,
+                            entries=len(ids), added=added, totals=totals)), flush=True)
+        else:
+            extra.update(pending)
+            pages.extend(new_pages)
+            stats[source] = totals
     return pages, stats
 
 

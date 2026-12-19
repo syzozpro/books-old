@@ -94,7 +94,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PLAY_SNAPSHOT: ${{ needs.google_index.outputs.snapshot }}
           APPSXRAY_SITEMAP_ROOTS: ${{ vars.APPSXRAY_SITEMAP_ROOTS }}
-        run: python -m catalog_pipeline.play_inputs index extra
+        run: |
+          timeout -k 10s 120s python -m catalog_pipeline.play_inputs index extra || {
+            rc=$?
+            [ "$rc" = 124 ] || exit "$rc"
+            python -m catalog_pipeline.play_inputs index-timeout extra
+          }
   extra_files:
     name: Supplemental sitemaps ${{ matrix.slot }}
     needs: extra_index
@@ -109,19 +114,29 @@ jobs:
       PLAY_SNAPSHOT: ${{ needs.extra_index.outputs.snapshot }}
       DOWNLOAD_SLOT: ${{ matrix.slot }}
     steps:
+      - if: ${{ fromJSON(env.PLAY_SNAPSHOT).no_downloads }}
+        run: echo "No available supplemental sources. Continuing with Google Play."
       - uses: actions/checkout@v4
+        if: ${{ !fromJSON(env.PLAY_SNAPSHOT).no_downloads }}
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
+        if: ${{ !fromJSON(env.PLAY_SNAPSHOT).no_downloads }}
         with:
           python-version: '3.12'
       - run: python -m pip install cryptography==46.0.7
-      - if: ${{ !fromJSON(env.PLAY_SNAPSHOT).restored }}
+        if: ${{ !fromJSON(env.PLAY_SNAPSHOT).no_downloads }}
+      - if: ${{ !fromJSON(env.PLAY_SNAPSHOT).restored && !fromJSON(env.PLAY_SNAPSHOT).no_downloads }}
         env:
           STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
-        run: python -m catalog_pipeline.play_inputs download extra
+        run: |
+          timeout -k 10s 300s python -m catalog_pipeline.play_inputs download extra || {
+            rc=$?
+            [ "$rc" = 124 ] || exit "$rc"
+            python -m catalog_pipeline.play_inputs download-timeout extra
+          }
       - uses: actions/upload-artifact@v4
-        if: ${{ !fromJSON(env.PLAY_SNAPSHOT).restored }}
+        if: ${{ !fromJSON(env.PLAY_SNAPSHOT).restored && !fromJSON(env.PLAY_SNAPSHOT).no_downloads }}
         with:
           name: play-input-${{ env.PIPELINE_CYCLE }}-${{ fromJSON(env.PLAY_SNAPSHOT).epoch }}-extra-${{ matrix.slot }}
           path: extra-${{ matrix.slot }}.enc

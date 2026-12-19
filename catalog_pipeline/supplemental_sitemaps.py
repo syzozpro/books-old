@@ -1,6 +1,7 @@
 """Public app sitemap sources. Each source yields (page label, package IDs)."""
 from collections import deque
 import gzip
+from http.client import HTTPException
 import io
 import os
 import re
@@ -9,6 +10,7 @@ from urllib.error import HTTPError
 from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import xml.etree.ElementTree as ET
+import zlib
 
 from .play import PACKAGE
 
@@ -23,6 +25,17 @@ APP_SITEMAP = re.compile(
     re.escape(ORIGIN) + r'/(?:sitemap-apps-|sitemaps/apps-)(?:[A-Za-z0-9_-]+\.)+xml(?:\.gz)?'
 )
 MAX_BYTES = 52_428_800
+# Only errors raised while reading an optional provider are recoverable.
+SOURCE_ERRORS = (OSError, HTTPException, EOFError, ValueError, ET.ParseError,
+                 zlib.error, LookupError)
+
+
+def warn_skip(name, phase, error):
+    reason = f'HTTP {error.code}' if isinstance(error, HTTPError) else type(error).__name__
+    if isinstance(error, HTTPError):
+        error.close()
+    print(f'::warning::Skipping {name} for this run ({phase}, {reason}).', flush=True)
+    return reason
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -90,13 +103,13 @@ def _parse_apps(stream):
     return children, packages
 
 
-def _download(opener, url):
+def _download(opener, url, *, timeout=40):
     request = Request(url, headers={
         'User-Agent': 'SyzozSitemapCheck/1.0 (+https://github.com/syzozpro/books-old)',
         'Accept-Encoding': 'gzip',
     })
     try:
-        response = opener.open(request, timeout=40)
+        response = opener.open(request, timeout=timeout)
     except HTTPError as error:
         error.close()
         raise
@@ -124,7 +137,9 @@ def appsxray_tasks():
     for number, root in enumerate(dict.fromkeys(roots)):
         if number:
             time.sleep(1)
-        children, packages = _download(opener, _validate_url(root))
+        # The actual XML index is the availability probe. Reuse its validated
+        # links and stop at the first unavailable index before dispatching jobs.
+        children, packages = _download(opener, _validate_url(root), timeout=10)
         tasks.update(dict.fromkeys(children if children else [root]))
     return list(tasks)
 
@@ -164,5 +179,8 @@ def iter_supplemental():
     for name, pages in SOURCES.items():
         if 'PLAY_SNAPSHOT' in os.environ and name in TASKS:
             continue
-        for label, packages in pages():
-            yield name, label, packages
+        try:
+            for label, packages in pages():
+                yield name, label, packages
+        except SOURCE_ERRORS as error:
+            yield name, warn_skip(name, 'download', error), None

@@ -21,6 +21,12 @@ In `catalog_pipeline/supplemental_sitemaps.py`, register a discovery function in
 
 ## Counts and recovery
 
+Google Play is required. AppsXray and other supplemental websites are optional. The first AppsXray application index doubles as the availability check, with a 10-second socket timeout. If any index is unavailable or invalid, the workflow warns and schedules no downloads for that source. When all optional indexes fail, a single no-op job preserves the workflow dependencies.
+
+If a file fails later, the downloader records an explicit failure in its encrypted output. Preparation discards the entire affected source for that run, including earlier tentative additions. Other sources can still supply those IDs. The final plan reports `skipped: true` and `added: 0`. A new cycle checks the source again. The optional index step has a two-minute deadline and each optional download step has five minutes. Hitting a deadline skips the sources in that step.
+
+Google failures, broken encryption and missing transfer artifacts remain errors. Only an explicit source skip can omit planned data.
+
 `prepared_play` reports Google entries and unique IDs. For each additional source, `on_google` counts entries already in Google's snapshot, `duplicate` counts previously accepted supplemental IDs and `added` counts fresh candidates. A missing counter means zero. The added count includes apps and potentially unavailable listings.
 
 The runner parses raw XML in memory. Compressed package lists are encrypted for transfer with two-day retention. The prepared partitions have the same 14-day retention as the collection journals. Host cleanup includes both sets after the stage retires. A missing or corrupt partition prevents collection. A published plan pins the original inputs for retries and repairs. Before publication, rerun failed jobs while the inputs exist. If the intermediate artifacts expire before a plan is published, rerun all jobs to build a fresh snapshot.

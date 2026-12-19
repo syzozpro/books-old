@@ -130,12 +130,21 @@ class PreparedTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 artifact_jobs.prepare(1, 'google_play')
             secondary.assert_not_called()
+        self.assertFalse(jobs.PLAN.exists())
+
+    def test_optional_timeout_drops_partial_results_in_direct_prepare(self):
+        def offline():
+            yield 'first', ['com.test.partial']
+            raise TimeoutError
+
         with patch('play_discovery.manifest', return_value=(TAG, 1)), \
              patch.object(prepared_play, 'iter_google', return_value=[(0, ['com.test.id'])]), \
-             patch.object(prepared_play, 'iter_supplemental', side_effect=TimeoutError):
-            with self.assertRaises(TimeoutError):
-                artifact_jobs.prepare(1, 'google_play')
-        self.assertFalse(jobs.PLAN.exists())
+             patch.dict(supplemental_sitemaps.SOURCES, {'appsxray': offline}, clear=True):
+            artifact_jobs.prepare(1, 'google_play')
+        plan = jobs.read_plan(1, 'google_play')
+        self.assertEqual(plan['discovery']['pages'], 1)
+        self.assertTrue(plan['prepared_play']['sources']['appsxray']['skipped'])
+        self.assertEqual(prepared_play.read_slot(plan, 0, Path('prepared-play/0.enc')), {0: ['com.test.id']})
 
     def test_reject_partition(self):
         plan = prepare_fixture()

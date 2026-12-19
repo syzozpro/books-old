@@ -99,11 +99,11 @@ class SupplementalTest(unittest.TestCase):
                 self.urls.clear()
                 self.pages[ROOT] = index(FIRST, path)
                 with self.assertRaises(ValueError):
-                    list(sources.iter_supplemental())
+                    list(sources.iter_appsxray())
                 self.assertEqual(self.urls, [ROOT])
                 with patch.dict(os.environ, APPSXRAY_SITEMAP_ROOTS=path):
                     with self.assertRaises(ValueError):
-                        list(sources.iter_supplemental())
+                        list(sources.iter_appsxray())
                 self.assertEqual(self.urls, [ROOT])
         redirect = self.builder.call_args.args[0]()
         self.assertIsNone(redirect.redirect_request(None, None, 302, '', {}, FIRST))
@@ -114,7 +114,7 @@ class SupplementalTest(unittest.TestCase):
                 self.urls.clear()
                 self.pages = {ROOT: index(FIRST, SECOND), FIRST: HTTPError(FIRST, code, '', {}, None)}
                 with self.assertRaises(HTTPError):
-                    list(sources.iter_supplemental())
+                    list(sources.iter_appsxray())
                 self.assertEqual(self.urls, [ROOT, FIRST])
 
     def test_incomplete_or_unexpected_response_yields_no_page(self):
@@ -128,7 +128,7 @@ class SupplementalTest(unittest.TestCase):
             with self.subTest(body=body):
                 self.pages[ROOT] = body
                 with self.assertRaises((ValueError, ET.ParseError, EOFError)):
-                    next(sources.iter_supplemental())
+                    next(sources.iter_appsxray())
 
     def test_transfer_and_expansion_limits(self):
         data = apps(*(['org.test'] * 200))
@@ -136,7 +136,7 @@ class SupplementalTest(unittest.TestCase):
             for body in (data, gzip.compress(data)):
                 self.pages[ROOT] = body
                 with self.assertRaisesRegex(ValueError, 'size limit'):
-                    next(sources.iter_supplemental())
+                    next(sources.iter_appsxray())
 
     def test_multichunk_xml_and_gzip(self):
         packages = [f'com.test{i}' for i in range(2_000)]

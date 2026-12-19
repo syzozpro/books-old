@@ -7,6 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+import xml.etree.ElementTree as ET
 
 from catalog_pipeline import artifact_jobs, jobs, play_inputs as inputs, prepared_play
 from catalog_pipeline.supplemental_sitemaps import appsxray_tasks
@@ -71,6 +73,77 @@ class DownloadMatrices(unittest.TestCase):
             (inputs.DIRECTORY / 'extra-59.enc').unlink()
             with self.assertRaises(FileNotFoundError):
                 list(inputs.read_supplemental())
+
+    def stage_google(self):
+        with patch.object(inputs, 'manifest', return_value=(TAG, 1)), \
+             patch.object(inputs, 'iter_google', return_value=[(0, ['com.test.google'])]):
+            os.environ['PLAY_SNAPSHOT'] = json.dumps(inputs.index('google'))
+            self.save_slot('google', 0)
+
+    def save_slot(self, stage, slot, **kwargs):
+        inputs.download(stage, slot, **kwargs)
+        source = Path(f'{stage}-{slot}.enc')
+        source.replace(inputs.DIRECTORY / source)
+
+    def test_offline_before_dispatch(self):
+        for error in [URLError('DNS failure'), ConnectionResetError(), TimeoutError(),
+                      ET.ParseError('bad XML'), EOFError(), ValueError('not an index'),
+                      *(HTTPError('test', code, 'offline', {}, None) for code in (403, 404, 429, 503))]:
+            with self.subTest(error=error):
+                self.stage_google()
+                with patch.dict(os.environ, APPSXRAY_SITEMAP_ROOTS=''), \
+                     patch('catalog_pipeline.supplemental_sitemaps._download', side_effect=error) as probe:
+                    info = inputs.index('extra')
+                    self.assertEqual(probe.call_count, 1)
+                    self.assertEqual(probe.call_args.kwargs['timeout'], 10)
+                self.assertTrue(info['no_downloads'])
+                self.assertEqual(info['tasks'], [])
+                self.assertEqual(info['slots'], [0])
+                os.environ['PLAY_SNAPSHOT'] = json.dumps(info)
+                pages, stats = prepared_play._collect(TAG, 1)
+                self.assertEqual(pages, [['com.test.google']])
+                self.assertTrue(stats['appsxray']['skipped'])
+
+    def test_partial_outage_keeps_other_sources_and_can_recover(self):
+        def apps(roots):
+            if roots == ['b']:
+                raise HTTPError('test', 503, 'offline', {}, None)
+            yield roots[0], ['com.shared.id', 'com.apps.partial']
+
+        def third(roots):
+            yield 'third', ['com.shared.id', 'com.other.game']
+
+        self.stage_google()
+        with patch.dict(inputs.TASKS, {'appsxray': lambda: ['a','b','c'], 'third': lambda: ['d']}, clear=True), \
+             patch.dict(inputs.SOURCES, {'appsxray': apps, 'third': third}, clear=True):
+            info = inputs.index('extra')
+            os.environ['PLAY_SNAPSHOT'] = json.dumps(info)
+            for slot in info['slots']:
+                self.save_slot('extra', slot)
+            pages, stats = prepared_play._collect(TAG, 1)
+            self.assertEqual(pages, [['com.test.google'], ['com.other.game', 'com.shared.id']])
+            self.assertTrue(stats['appsxray']['skipped'])
+            self.assertEqual(stats['third']['added'], 2)
+            with patch.dict(inputs.SOURCES, {'appsxray': lambda roots: [('b', ['com.apps.new'])]}):
+                self.save_slot('extra', 1)
+            pages, stats = prepared_play._collect(TAG, 1)
+            self.assertEqual(stats['appsxray']['added'], 3)
+            self.assertEqual(stats['third']['added'], 1)
+            self.save_slot('extra', 1, timed_out=True)
+            self.assertEqual(prepared_play._collect(TAG, 1)[0],
+                             [['com.test.google'], ['com.other.game', 'com.shared.id']])
+
+    def test_timeout_and_google_integrity(self):
+        self.stage_google()
+        info = inputs.index('extra', timed_out=True)
+        os.environ['PLAY_SNAPSHOT'] = json.dumps(info)
+        self.assertEqual(prepared_play._collect(TAG, 1)[0], [['com.test.google']])
+        (inputs.DIRECTORY / 'google-0.enc').unlink()
+        with self.assertRaises(FileNotFoundError):
+            prepared_play._collect(TAG, 1)
+        with patch.object(inputs, 'manifest', side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                inputs.index('google')
 
     def test_dynamic_roots_and_duplicates(self):
         prefix = 'https://appsxray.com/sitemaps/apps-'
