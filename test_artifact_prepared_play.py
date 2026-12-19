@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from catalog_pipeline import artifact_jobs, jobs, prepared_play, supplemental_sitemaps
+from catalog_pipeline.discovery import PlayDiscovery
 
 TAG = '2026-12-17_1797566543'
 
@@ -88,6 +89,39 @@ class PreparedTest(unittest.TestCase):
                      patch('catalog_pipeline.artifact_restore.download_artifact', download):
                     run_fixture(slot)
                     ls.assert_called_once_with('123')
+
+    def test_prepared_candidates_still_require_listing_checks(self):
+        known = 'com.example.known'
+        game = 'com.example.game'
+        app = 'com.example.app'
+        ids = sorted([known, game, app])
+        submissions = []
+        def rpc(request, timeout):
+            action = request['action']
+            if action == 'discovery-pages-current':
+                return {'pages': []}
+            if action == 'discovery-page':
+                return {'processed': 0}
+            if action == 'discovery-known':
+                return {'packages': [known]}
+            self.assertEqual(action, 'discovery-submit')
+            submissions.append(request)
+            return {'processed': len(ids)}
+
+        def listing(needed, timeout, discovery):
+            self.assertTrue(discovery)
+            self.assertEqual(needed, sorted([game, app]))
+            return {game: {'title': 'Game'}, app: {'availability': 'excluded',
+                    'evidence': 'play_non_game_category', 'category': 'TOOLS'}}, {}
+
+        worker = PlayDiscovery(1, rpc, clock=lambda: 0, prepared={100000: ids}, fetch=listing)
+        with patch('catalog_pipeline.discovery.sitemap', side_effect=AssertionError):
+            worker.run_page({'snapshot': TAG, 'pages': 100001}, 100000, 200)
+            with self.assertRaises(ValueError):
+                worker.run_page({'snapshot': TAG, 'pages': 100001}, 99999, 200)
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual(list(submissions[0]['records']), [game])
+        self.assertEqual(list(submissions[0]['excluded']), [app])
 
     def test_incomplete_source(self):
         with patch('play_discovery.manifest', return_value=(TAG, 2)), \
