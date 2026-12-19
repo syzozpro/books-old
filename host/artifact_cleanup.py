@@ -20,6 +20,8 @@ def owned_artifact_name(name, cycle, provider):
                 rf'catalog-checkpoint-{stem}-{slot}(?:-attempt-[1-9][0-9]*)?']
     if provider == 'steam':
         patterns += [rf'catalog-ranking-part-{stem}-{slot}', rf'catalog-rankings-{stem}']
+    if provider == 'google_play':
+        patterns.append(rf'play-sitemaps-{cycle}-[1-9][0-9]*-{slot}')
     return any(re.fullmatch(pattern, name) for pattern in patterns)
 
 

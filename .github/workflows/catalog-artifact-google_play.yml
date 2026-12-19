@@ -22,8 +22,6 @@ concurrency:
 env:
   PIPELINE_CYCLE: ${{ inputs.cycle }}
   INPUT_TAG: ${{ inputs.input_tag }}
-  STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
-  GH_TOKEN: ${{ github.token }}
   PLAY_REQUEST_PARALLELISM: '50'
 jobs:
   prepare:
@@ -36,7 +34,18 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install cryptography==46.0.7
       - name: Prepare provider snapshot without host connection
+        env:
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          APPSXRAY_SITEMAP_ROOTS: ${{ vars.APPSXRAY_SITEMAP_ROOTS }}
         run: python -m catalog_pipeline.artifact_jobs prepare --provider google_play --cycle "$PIPELINE_CYCLE"
+      - name: Install pinned artifact client
+        if: hashFiles('plan-restored') == ''
+        working-directory: .github/actions/play-sitemaps
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Publish encrypted sitemap partitions before the plan
+        if: hashFiles('plan-restored') == ''
+        uses: ./.github/actions/play-sitemaps
       - uses: actions/upload-artifact@v4
         if: success() && hashFiles('plan-restored') == ''
         with:
@@ -59,6 +68,8 @@ jobs:
         worker: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59]
     env:
       WORKER_SLOT: ${{ matrix.worker }}
+      STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

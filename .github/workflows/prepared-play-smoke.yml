@@ -1,0 +1,55 @@
+name: Prepared Play delivery smoke test
+on:
+  push:
+    branches: [feature/prepared-play-sitemaps]
+    paths: [.github/workflows/prepared-play-smoke.yml, '.github/actions/play-sitemaps/**']
+permissions:
+  contents: read
+  actions: read
+env:
+  STEAM_SYNC_TOKEN: test-only-synthetic-play-inputs-and-no-host
+  PLAY_REQUEST_PARALLELISM: '50'
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - run: python -c "from test_artifact_prepared_play import prepare_fixture; prepare_fixture()"
+      - working-directory: .github/actions/play-sitemaps
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: ./.github/actions/play-sitemaps
+      - uses: actions/upload-artifact@v4
+        with:
+          name: catalog-plan-1-google_play
+          path: pipeline-plan.json
+          if-no-files-found: error
+          retention-days: 1
+  inspect:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        slot: [0, 1, 59]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - uses: actions/download-artifact@v4
+        with:
+          name: catalog-plan-1-google_play
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SLOT: ${{ matrix.slot }}
+        run: python -c "import os; from test_artifact_prepared_play import run_fixture; run_fixture(int(os.environ['SLOT']))"

@@ -7,7 +7,7 @@ function pipeline_require_active(int $cycle,string $provider):void {
 function pipeline_discovery_plan(int $cycle,string $provider,array $manifest):array {
  pipeline_provider($provider);
  if($provider==='google_play'){
-  if(!is_string($manifest['snapshot']??null)||!preg_match('/^\d{4}-\d{2}-\d{2}_\d{8,12}$/D',$manifest['snapshot'])||!is_int($manifest['pages']??null)||$manifest['pages']<1||$manifest['pages']>100000)throw new InvalidArgumentException('Invalid discovery manifest');
+  if(!is_string($manifest['snapshot']??null)||!preg_match('/^\d{4}-\d{2}-\d{2}_\d{8,12}$/D',$manifest['snapshot'])||!is_int($manifest['pages']??null)||$manifest['pages']<1)throw new InvalidArgumentException('Invalid discovery manifest');
   $manifest=['snapshot'=>$manifest['snapshot'],'pages'=>$manifest['pages']];
  }else{
   if(!is_int($manifest['total']??null)||$manifest['total']<1||$manifest['total']>10000000||($manifest['page_size']??null)!==100)throw new InvalidArgumentException('Invalid Steam discovery manifest');
@@ -24,7 +24,7 @@ function pipeline_discovery_plan(int $cycle,string $provider,array $manifest):ar
 /** Bounded primary-key lookups; completed receipts are immutable within a cycle. */
 function pipeline_discovery_pages_current(int $cycle,string $provider,array $pages):array {
  pipeline_provider($provider);if(!array_is_list($pages)||!$pages||count($pages)>50||count(array_unique($pages,SORT_REGULAR))!==count($pages))throw new InvalidArgumentException('Invalid discovery page batch');
- foreach($pages as $page)if(!is_int($page)||$page<0||$page>=100000)throw new InvalidArgumentException('Invalid discovery page number');
+ foreach($pages as $page)if(!is_int($page)||$page<0||($provider==='steam'&&$page>=100000))throw new InvalidArgumentException('Invalid discovery page number');
  $marks=implode(',',array_fill(0,count($pages),'?'));$q=catalog_v2_db()->prepare('SELECT page_number,processed,total_items FROM pipeline_discovery_pages WHERE cycle_id=? AND provider=? AND page_number IN ('.$marks.') ORDER BY page_number');$q->execute(array_merge([$cycle,$provider],$pages));$out=[];
  foreach($q as $r)$out[]=['page'=>(int)$r['page_number'],'processed'=>(int)$r['processed'],'total'=>(int)$r['total_items']];return ['pages'=>$out];
 }

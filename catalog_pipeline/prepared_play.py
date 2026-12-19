@@ -13,9 +13,6 @@ from .google_sitemaps import iter_google
 from .play_xml import encode_page, decode_page, MAX_BYTES
 from .supplemental_sitemaps import iter_supplemental
 
-# Existing host manifest and registration bounds. Repack, never truncate.
-HOST_PAGES = 100_000
-REGISTRATION_SIZE = 1000
 DIRECTORY = Path('prepared-play')
 
 
@@ -48,28 +45,16 @@ def _collect(snapshot, count):
             else:
                 extra.add(package)
                 additions.append(package)
-        totals['added'] += len(additions)
-        if additions:
-            pages.append(sorted(additions))
+        added = len(additions)
+        # Keep the source boundary and the original Google page numbers.
+        # A short remainder becomes its own file, never mixed with the next source.
+        additions.sort()
+        for start in range(0, added, 50):
+            pages.append(additions[start:start + 50])
+        totals['added'] += added
         print(wire(dict(phase='supplemental', source=source, file=label,
-                        entries=len(ids), added=len(additions), totals=totals)), flush=True)
+                        entries=len(ids), added=added, totals=totals)), flush=True)
     return pages, stats
-
-
-def _split(pages):
-    """Keep source page boundaries unless the existing host needs denser pages."""
-    size = REGISTRATION_SIZE
-    count = sum(max(1, (len(p) + size - 1) // size) for p in pages)
-    if count <= HOST_PAGES:
-        return [p[i:i + size] for p in pages for i in range(0, max(1, len(p)), size)]
-    from itertools import chain, islice
-    ids = chain.from_iterable(pages)
-    packed = []
-    while batch := list(islice(ids, size)):
-        packed.append(sorted(set(batch)))
-    if len(packed) > HOST_PAGES:
-        raise ValueError('Prepared data exceeds the existing host manifest capacity')
-    return packed
 
 
 def _context(plan, slot):
@@ -89,9 +74,7 @@ def _digest(path):
 
 def prepare_pages(plan, directory=DIRECTORY):
     d = plan['discovery']
-    clean, sources = _collect(d['snapshot'], d['pages'])
-    pages = _split(clean)
-    del clean
+    pages, sources = _collect(d['snapshot'], d['pages'])
     d['pages'] = len(pages)
     slots = range(plan['workers'])
     directory.mkdir(exist_ok=True)
@@ -130,3 +113,19 @@ def read_slot(plan, slot, path):
                     raise ValueError('Invalid prepared Play member')
                 result[number] = decode_page(pages.read(member))
             return result
+
+
+def fetch_slot(plan, slot):
+    """Repairs and retries must read the artifact from the original prepare job."""
+    from .artifact_restore import list_artifacts, download_artifact
+    origin = plan['github']
+    name = f"play-sitemaps-{plan['cycle']}-{origin['attempt']}-{slot}"
+    repository, artifacts = list_artifacts(origin['run_id'])
+    matches = [a for a in artifacts if a['name'] == name]
+    if len(matches) != 1 or matches[0].get('expired'):
+        raise RuntimeError('Missing, expired or ambiguous prepared Play partition')
+    with tempfile.TemporaryDirectory() as folder:
+        member = f'{slot}.enc'
+        path = Path(folder) / member
+        download_artifact(repository, matches[0]['id'], path, member)
+        return read_slot(plan, slot, path)

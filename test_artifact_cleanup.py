@@ -10,6 +10,13 @@ from pipeline_scheduler import GitHubRejected
 
 
 class ArtifactCleanupTests(unittest.TestCase):
+    def test_prepared_sitemaps_belong_only_to_their_play_cycle(self):
+        self.assertTrue(owned_artifact_name('play-sitemaps-142-3-59', 142, 'google_play'))
+        self.assertFalse(owned_artifact_name('play-sitemaps-142-3-59', 142, 'steam'))
+        for name in ('play-sitemaps-142-0-0', 'play-sitemaps-142-3-60',
+                     'play-sitemaps-143-1-0', 'play-sitemaps-142-1-0-other'):
+            self.assertFalse(owned_artifact_name(name, 142, 'google_play'))
+
     def test_orphan_cleanup_only_removes_reserved_directories(self):
         with tempfile.TemporaryDirectory() as temporary:
             stage = Path(temporary)
