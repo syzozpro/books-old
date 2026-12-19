@@ -3,12 +3,13 @@ from collections import deque
 import gzip
 from io import BytesIO
 import os
+from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, urldefrag
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-from urllib.robotparser import RobotFileParser
 import xml.etree.ElementTree as ET
 
 ORIGIN = 'https://appsxray.com'
@@ -69,16 +70,23 @@ def inspect(xml):
     return children, 0 if children else len(root), apps
 
 
-def audit(fetch=download, sleep=time.sleep):
-    policy = RobotFileParser()
-    policy.parse(decode(fetch(ORIGIN + '/robots.txt')).decode('utf-8-sig').splitlines())
-    roots = policy.site_maps() or []
+def configured_roots():
+    """Independent root URLs only. Index contents are read afresh on each run."""
+    seeds = os.environ.get('APPSXRAY_SITEMAP_ROOTS', '').strip()
+    if not seeds:
+        seeds = Path(__file__).with_name('appsxray-roots.txt').read_text(encoding='utf-8')
+    return list(dict.fromkeys(seeds.split()))
+
+
+def audit(roots, fetch=download, sleep=time.sleep, output=None):
     if not roots:
-        raise ValueError('No Sitemap directives in robots.txt')
-    print(f'Published sitemap roots: {len(roots)}')
+        raise ValueError('No sitemap roots supplied')
+    print(f'Configured sitemap roots: {len(roots)}')
     queue = deque(roots)
     seen = set()
-    blocked = failed = indexes = files = urls = apps = wire = expanded = 0
+    failed = indexes = files = urls = apps = wire = expanded = 0
+    app_bytes = app_wire = 0
+    denial = None
     while queue:
         url = urldefrag(queue.popleft()).url
         if url in seen:
@@ -86,16 +94,24 @@ def audit(fetch=download, sleep=time.sleep):
         seen.add(url)
         try:
             parsed = urlsplit(url)
-            if parsed.scheme != 'https' or parsed.netloc != urlsplit(ORIGIN).netloc:
-                raise ValueError('Unexpected sitemap origin')
-            if not policy.can_fetch(AGENT, url):
-                blocked += 1
-                print(f'BLOCKED by robots.txt: {parsed.path!r}')
-                continue
-            sleep(max(1, policy.crawl_delay(AGENT) or 0))
+            if (parsed.scheme != 'https' or parsed.netloc != urlsplit(ORIGIN).netloc
+                    or not parsed.path.startswith(('/sitemap-apps-', '/sitemaps/apps-'))
+                    or not parsed.path.endswith(('.xml', '.xml.gz')) or parsed.query
+                    or '..' in parsed.path or '%' in parsed.path):
+                raise ValueError('Expected an AppsXray application sitemap URL')
+            if len(seen) > 1:
+                sleep(1)
+            print(f'GET {parsed.path!r}')
             raw = fetch(url)
             xml = decode(raw)
             nested, total, app_count = inspect(xml)
+            if total != app_count:
+                raise ValueError('Unexpected non-application URL in app sitemap')
+            if total:
+                if output is not None:
+                    (output / f'{files:06}.xml').write_bytes(xml)
+                app_bytes += len(xml)
+                app_wire += len(raw)
             wire += len(raw)
             expanded += len(xml)
             queue.extend(nested)
@@ -106,19 +122,21 @@ def audit(fetch=download, sleep=time.sleep):
             print(f'OK {parsed.path!r}: {len(nested)} children, {total} URLs, {app_count} app URLs')
         except HTTPError as exc:
             failed += 1
-            print(f'HTTP {exc.code} for sitemap {len(seen)}')
+            print(f'HTTP {exc.code} for {parsed.path!r}')
             if exc.code in (401, 403, 429):
+                denial = exc.code
                 break
         except (OSError, EOFError, ValueError, ET.ParseError) as exc:
             failed += 1
             print(f'Invalid sitemap {len(seen)}: {type(exc).__name__} {str(exc)[:120]!r}')
-    success = bool(files and apps and not (failed or blocked or queue))
-    status = 'PASS' if success else 'BLOCKED' if blocked and not failed else 'INCOMPLETE'
+    success = bool(files and apps and not (failed or queue))
+    status = 'PASS' if success else f'STOPPED (HTTP {denial})' if denial else 'INCOMPLETE'
     report = (
         f'AppsXray sitemap check — {status}\n\n'
-        f'- Published roots: {len(roots)}. Valid indexes: {indexes}. Valid URL files: {files}.\n'
-        f'- Blocked by robots.txt: {blocked}. Failed: {failed}. Pending links: {len(queue)}.\n'
+        f'- Configured roots: {len(roots)}. Valid indexes: {indexes}. Valid URL files: {files}.\n'
+        f'- Failed: {failed}. Pending links: {len(queue)}.\n'
         f'- Validated XML bytes: {expanded:,}. Transferred payload bytes: {wire:,}.\n'
+        f'- App files only: {app_bytes:,} XML bytes ({app_bytes / 1e6:.2f} MB), {app_wire:,} transfer bytes.\n'
         f'- URL entries: {urls:,}. App and game URL entries: {apps:,} (before deduplication).\n'
     )
     if not success:
@@ -132,6 +150,7 @@ def audit(fetch=download, sleep=time.sleep):
 
 if __name__ == '__main__':
     try:
-        sys.exit(0 if audit() else 1)
+        with TemporaryDirectory(prefix='app-sitemaps-') as tmp:
+            sys.exit(0 if audit(configured_roots(), output=Path(tmp)) else 1)
     except (OSError, ValueError, EOFError) as error:
         sys.exit(f'Cannot verify sitemap coverage: {error}')

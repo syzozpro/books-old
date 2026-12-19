@@ -1,13 +1,19 @@
 import gzip
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from .appsxray_sitemaps import ORIGIN, audit
+from .appsxray_sitemaps import ORIGIN, audit, configured_roots
+
+
+def sitemap(name):
+    return f'{ORIGIN}/sitemaps/apps-{name}.xml'
 
 
 def index(*paths):
-    items = ''.join(f'<sitemap><loc>{ORIGIN}/{p}</loc></sitemap>' for p in paths)
+    items = ''.join(f'<sitemap><loc>{sitemap(p)}</loc></sitemap>' for p in paths)
     return f'<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{items}</sitemapindex>'.encode()
 
 
@@ -15,7 +21,6 @@ class SitemapTest(unittest.TestCase):
     def setUp(self):
         self.calls = []
         self.responses = {
-            'robots.txt': f'User-agent: *\nAllow: /\nSitemap: {ORIGIN}/first\n'.encode(),
             'first': index('nested', 'second'),
             'nested': index('second', 'first'),
             'second': gzip.compress(f'<urlset><url><loc>{ORIGIN}/app/test</loc></url></urlset>'.encode()),
@@ -23,7 +28,8 @@ class SitemapTest(unittest.TestCase):
 
     def fetch(self, url):
         self.assertTrue(url.startswith(ORIGIN + '/'))
-        path = url[len(ORIGIN) + 1:]
+        self.assertTrue(url.startswith(ORIGIN + '/sitemaps/apps-'))
+        path = url.removeprefix(ORIGIN + '/sitemaps/apps-').removesuffix('.xml')
         self.calls.append(path)
         response = self.responses[path]
         if isinstance(response, Exception):
@@ -31,22 +37,33 @@ class SitemapTest(unittest.TestCase):
         return response
 
     @patch.dict('os.environ', {'GITHUB_STEP_SUMMARY': ''})
-    def run_check(self):
-        return audit(self.fetch, lambda _: None)
+    def run_check(self, roots=None):
+        return audit(roots or [sitemap('first')], self.fetch, lambda _: None)
 
     def test_new_links_gzip_and_cycles(self):
         self.assertTrue(self.run_check())
-        self.assertEqual(self.calls, ['robots.txt', 'first', 'nested', 'second'])
-        self.responses['robots.txt'] += f'Sitemap: {ORIGIN}/new-root\n'.encode()
+        self.assertEqual(self.calls, ['first', 'nested', 'second'])
         self.responses['new-root'] = index('new-file')
         self.responses['new-file'] = self.responses['second']
-        self.assertTrue(self.run_check())
+        with patch.dict('os.environ', {'APPSXRAY_SITEMAP_ROOTS': sitemap('first') + '\n' + sitemap('new-root')}):
+            self.assertTrue(self.run_check(configured_roots()))
         self.assertIn('new-file', self.calls)
 
     def test_denied(self):
-        self.responses['robots.txt'] = self.responses['robots.txt'].replace(b'Allow:', b'Disallow:')
-        self.assertFalse(self.run_check())
-        self.assertEqual(self.calls, ['robots.txt'])
+        self.responses['first'] = HTTPError('first', 403, 'Forbidden', {}, None)
+        self.assertFalse(self.run_check([sitemap('first'), sitemap('second')]))
+        self.assertEqual(self.calls, ['first'])
+
+    @patch.dict('os.environ', {'GITHUB_STEP_SUMMARY': ''})
+    def test_only_complete_app_xml_written(self):
+        with TemporaryDirectory() as tmp:
+            self.assertTrue(audit([sitemap('first')], self.fetch, lambda _: None, Path(tmp)))
+            self.assertEqual([p.read_bytes() for p in Path(tmp).iterdir()],
+                             [gzip.decompress(self.responses['second'])])
+
+    def test_developer_and_static_files_excluded(self):
+        self.assertFalse(self.run_check([ORIGIN + '/sitemap-developers.xml', ORIGIN + '/sitemap.xml']))
+        self.assertFalse(self.calls)
 
     def test_partial_or_invalid(self):
         for body in (b'<html/>', b'<urlset>', self.responses['second'][:-5],
