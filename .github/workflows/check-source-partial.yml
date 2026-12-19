@@ -1,0 +1,156 @@
+name: Optional source check partial
+on:
+  push:
+    branches: [test/play-optional-source-check]
+    paths: ['.github/workflows/check-source-partial.yml', 'simulate_play_source.py']
+permissions:
+  contents: read
+  actions: read
+env:
+  PIPELINE_CYCLE: '1'
+  SITE_CASE: 'partial'
+  TEST_KEY: synthetic-test-only-encryption-for-source-checks
+  PLAY_REQUEST_PARALLELISM: '50'
+jobs:
+  google_index:
+    runs-on: ubuntu-24.04
+    outputs:
+      snapshot: ${{ steps.google.outputs.snapshot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - id: google
+        env:
+          STEAM_SYNC_TOKEN: ${{ env.TEST_KEY }}
+        run: |
+          python - <<'PY'
+          import os,json
+          from unittest.mock import patch
+          from catalog_pipeline import play_inputs
+          with patch.object(play_inputs, 'manifest', return_value=('2026-12-17_1797566543',1)):
+              os.environ['PLAY_SNAPSHOT']=json.dumps(play_inputs.index('google'))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              print('snapshot='+os.environ['PLAY_SNAPSHOT'], file=f)
+          with patch.object(play_inputs, 'iter_google', return_value=[(0,['com.test.google'])]):
+              play_inputs.download('google', 0)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: play-input-1-1-google-0
+          path: google-0.enc
+          retention-days: 1
+  extra_index:
+    needs: google_index
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      snapshot: ${{ steps.index.outputs.snapshot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - id: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAY_SNAPSHOT: ${{ needs.google_index.outputs.snapshot }}
+          APPSXRAY_SITEMAP_ROOTS: https://appsxray.com/sitemap-apps-0.xml
+        run: |
+          timeout -k 10s 120s python simulate_play_source.py index extra || {
+            rc=$?
+            [ "$rc" = 124 ] || exit "$rc"
+            python simulate_play_source.py index-timeout extra
+          }
+  extra_files:
+    name: Supplemental sitemaps ${{ matrix.slot }}
+    needs: extra_index
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 60
+      matrix:
+        slot: ${{ fromJSON(needs.extra_index.outputs.snapshot).slots }}
+    env:
+      PLAY_SNAPSHOT: ${{ needs.extra_index.outputs.snapshot }}
+      DOWNLOAD_SLOT: ${{ matrix.slot }}
+    steps:
+      - if: ${{ fromJSON(env.PLAY_SNAPSHOT).no_downloads }}
+        run: echo "No available supplemental sources. Continuing with Google Play."
+      - uses: actions/checkout@v4
+        if: ${{ !fromJSON(env.PLAY_SNAPSHOT).no_downloads }}
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: ${{ !fromJSON(env.PLAY_SNAPSHOT).no_downloads }}
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+        if: ${{ !fromJSON(env.PLAY_SNAPSHOT).no_downloads }}
+      - if: ${{ !fromJSON(env.PLAY_SNAPSHOT).restored && !fromJSON(env.PLAY_SNAPSHOT).no_downloads }}
+        env:
+          STEAM_SYNC_TOKEN: ${{ env.TEST_KEY }}
+        run: |
+          timeout -k 10s 300s python simulate_play_source.py download extra || {
+            rc=$?
+            [ "$rc" = 124 ] || exit "$rc"
+            python simulate_play_source.py download-timeout extra
+          }
+      - uses: actions/upload-artifact@v4
+        if: ${{ !fromJSON(env.PLAY_SNAPSHOT).restored && !fromJSON(env.PLAY_SNAPSHOT).no_downloads }}
+        with:
+          name: play-input-${{ env.PIPELINE_CYCLE }}-${{ fromJSON(env.PLAY_SNAPSHOT).epoch }}-extra-${{ matrix.slot }}
+          path: extra-${{ matrix.slot }}.enc
+          compression-level: 0
+          overwrite: true
+          retention-days: 2
+          if-no-files-found: error
+  prepare:
+    needs: [extra_index, extra_files]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PLAY_SNAPSHOT: ${{ needs.extra_index.outputs.snapshot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - uses: actions/download-artifact@v4
+        if: ${{ !fromJSON(env.PLAY_SNAPSHOT).restored }}
+        with:
+          pattern: play-input-${{ env.PIPELINE_CYCLE }}-${{ fromJSON(env.PLAY_SNAPSHOT).epoch }}-*
+          path: play-inputs
+          merge-multiple: true
+      - name: Verify the collector plan and all 60 partitions
+        env:
+          STEAM_SYNC_TOKEN: ${{ env.TEST_KEY }}
+        run: |
+          python - <<'PY'
+          import os
+          from catalog_pipeline import artifact_jobs, jobs, prepared_play as p
+          artifact_jobs.prepare(1,'google_play')
+          plan=jobs.read_plan(1,'google_play')
+          pages={}
+          for slot in range(60):
+              pages.update(p.read_slot(plan,slot,p.DIRECTORY/f'{slot}.enc'))
+          app=plan['prepared_play']['sources']['appsxray']
+          if os.environ['SITE_CASE']=='healthy':
+              assert pages=={0:['com.test.google'],1:['com.sample.leaf0'],2:['com.sample.leaf1']}, pages
+              assert app['added']==2
+          else:
+              assert pages=={0:['com.test.google']}, pages
+              assert app['skipped'] and app['added']==0
+          print('PASS',os.environ['SITE_CASE'],pages,app)
+          PY
