@@ -19,7 +19,7 @@ class GoogleSitemapsTests(unittest.TestCase):
         expected[3] = (3, [])
         contents = {sitemap_url(SNAPSHOT, i, len(expected)): ids for i, ids in expected}
 
-        def fetch(url, deadline):
+        def fetch(url, deadline, opener):
             if url == sitemap_url(SNAPSHOT, 0, len(expected)):
                 self.assertTrue(second_read.wait(5), 'Reads did not overlap')
             if url == sitemap_url(SNAPSHOT, 1, len(expected)):
@@ -42,7 +42,7 @@ class GoogleSitemapsTests(unittest.TestCase):
             submit.return_value.cancel.assert_called()
 
     def test_missing_contents_stop_the_stream(self):
-        def fetch(url, deadline):
+        def fetch(url, deadline, opener):
             return (None if '-00001-' in url else ['com.example.one']), {}
 
         with patch('catalog_pipeline.google_sitemaps.sitemap', side_effect=fetch):
@@ -58,7 +58,7 @@ class GoogleSitemapsTests(unittest.TestCase):
             b'<urlset><url><loc>https://play.google.com/store/apps/details?id=com.example.one</loc>'
             b'</url></urlset>'))
         response.headers = {}
-        with patch('play_discovery.urlopen', side_effect=[busy, response]) as request, \
+        with patch('catalog_pipeline.google_sitemaps._PlayConnections.open', side_effect=[busy, response]) as request, \
                 patch('play_discovery.time.sleep') as sleep:
             self.assertEqual(list(iter_google(SNAPSHOT, 1)), [(0, ['com.example.one'])])
             self.assertEqual([call.args[0].full_url for call in request.call_args_list], [url, url])
@@ -66,7 +66,7 @@ class GoogleSitemapsTests(unittest.TestCase):
 
     def test_missing_file_propagates_provider_failure(self):
         missing = HTTPError(sitemap_url(SNAPSHOT, 0, 1), 404, 'Missing', {}, None)
-        with patch('play_discovery.urlopen', side_effect=missing) as request:
+        with patch('catalog_pipeline.google_sitemaps._PlayConnections.open', side_effect=missing) as request:
             with self.assertRaises(HTTPError):
                 list(iter_google(SNAPSHOT, 1))
             request.assert_called_once()
