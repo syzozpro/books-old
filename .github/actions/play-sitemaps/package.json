@@ -1,0 +1,7 @@
+{
+  "name": "play-sitemap-delivery",
+  "private": true,
+  "dependencies": {
+    "@actions/artifact": "6.3.1"
+  }
+}

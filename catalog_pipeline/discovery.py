@@ -10,13 +10,14 @@ from .play import PACKAGE
 
 
 class PlayDiscovery:
-    def __init__(self, cycle, rpc, clock=time.monotonic, sleep=time.sleep, page_stride=1, fetch=None):
+    def __init__(self, cycle, rpc, clock=time.monotonic, sleep=time.sleep, page_stride=1, fetch=None, prepared=None):
         if type(page_stride) is not int or not 1 <= page_stride <= 100000:
             raise ValueError("Invalid discovery page stride")
         self.cycle = cycle
         self.page_stride = page_stride
         self.page_states = {}
         self.fetch = fetch or fetch_play
+        self.prepared = prepared
         self.worker = Worker(cycle, rpc, clock=clock, sleep=sleep)
         self.trace_packages = {p.strip() for p in os.environ.get('PLAY_TRACE_PACKAGES', '').split(',')[:20]
                                if len(p.strip()) <= 250 and PACKAGE.fullmatch(p.strip())}
@@ -57,8 +58,11 @@ class PlayDiscovery:
                 return {'page': number, 'processed': saved['processed']}
         if self.worker.clock() > deadline-65:
             raise BudgetExhausted('Discovery page remains unfinished')
-        url = sitemap_url(plan['snapshot'], number, plan['pages'])
-        packages, _ = sitemap(url, deadline=deadline-35)
+        if self.prepared is None:
+            url = sitemap_url(plan['snapshot'], number, plan['pages'])
+            packages, _ = sitemap(url, deadline=deadline-35)
+        else:
+            packages = self.prepared.get(number)
         if packages is None:
             raise ValueError('Expected full discovery page')
         for package in self.trace_packages.intersection(packages):

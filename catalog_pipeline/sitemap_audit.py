@@ -10,7 +10,7 @@ from play_discovery import PACKAGE, sitemap, sitemap_url
 
 
 def audit(snapshot, pages, targets, parallelism=50, fetch=sitemap, report=None):
-    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}_\d{8,12}', snapshot) or type(pages) is not int or not 1 <= pages <= 100000:
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}_\d{8,12}', snapshot) or type(pages) is not int or pages < 1:
         raise ValueError('Invalid snapshot')
     if not targets or len(targets)>50 or any(not isinstance(p,str) or len(p)>250 or not PACKAGE.fullmatch(p) for p in targets):
         raise ValueError('Invalid target packages')

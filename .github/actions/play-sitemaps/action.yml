@@ -1,0 +1,5 @@
+name: Publish prepared Play partitions
+description: Publish one encrypted sitemap archive per Play worker before publishing the plan.
+runs:
+  using: node24
+  main: upload.mjs

@@ -106,25 +106,29 @@ def read_plan(cycle, provider):
 def work(cycle, provider, slot, seconds, *, rankings_external=False):
     if not 0 <= slot < WORKERS or not 120 <= seconds <= 21000:
         raise ValueError('Invalid worker bounds')
-    if read_plan(cycle, provider).get('provider_complete') is True:
+    plan = read_plan(cycle, provider)
+    if plan.get('provider_complete') is True:
         return {'state':'complete','discovery_pages':0,'phases':[]}
+    pages = None
+    if provider == 'google_play' and 'prepared_play' in plan:
+        from .prepared_play import fetch_slot
+        pages = fetch_slot(plan, slot)
     parallelism = int(os.environ.get('PLAY_REQUEST_PARALLELISM', '1')) if provider == 'google_play' else 1
     if not 1 <= parallelism <= 100:
         raise ValueError('Play request parallelism must be 1–100')
     if parallelism == 1:
-        return work_lane(cycle, provider, slot, seconds, rankings_external=rankings_external)
-    if not 0 <= slot < WORKERS or not 120 <= seconds <= 21000:
-        raise ValueError('Invalid worker bounds')
+        return work_lane(cycle, provider, slot, seconds, prepared=pages,
+                         rankings_external=rankings_external)
     from .parallel import run_lanes
     deadline = time.monotonic()+seconds
-    plan = read_plan(cycle, provider)
     bind_run(cycle, provider, deadline-70)
     return run_lanes(parallelism, rpc, lambda lane, host_rpc, fetch, deadline:
         work_lane(cycle, provider, slot, seconds, lane=lane, lanes=parallelism,
-                  plan=plan, host_rpc=host_rpc, fetch=fetch, deadline=deadline), max(0, deadline-time.monotonic()))
+                  plan=plan, prepared=pages, host_rpc=host_rpc, fetch=fetch, deadline=deadline),
+        max(0, deadline-time.monotonic()))
 
 
-def work_lane(cycle, provider, slot, seconds, *, lane=0, lanes=1, plan=None,
+def work_lane(cycle, provider, slot, seconds, *, lane=0, lanes=1, plan=None, prepared=None,
               host_rpc=None, fetch=None, deadline=None, rankings_external=False):
     if not 0 <= slot < WORKERS or not 120 <= seconds <= 21000:
         raise ValueError('Invalid worker bounds')
@@ -148,7 +152,13 @@ def work_lane(cycle, provider, slot, seconds, *, lane=0, lanes=1, plan=None,
     ranking_attempts = 0
     final_discovery_attempted = False
     with (ListingStatus(store_listing_status) if provider == 'steam' else nullcontext(None)) as free_status:
-        discovery = PlayDiscovery(cycle, host_rpc, page_stride=WORKERS*lanes, fetch=fetch) if provider == 'google_play' else SteamDiscovery(cycle, host_rpc, plan['tags'], free_status=free_status)
+        if provider == 'google_play':
+            if 'prepared_play' in plan and prepared is None:
+                raise ValueError('Prepared Play partition required')
+            discovery = PlayDiscovery(cycle, host_rpc, page_stride=WORKERS*lanes,
+                                      fetch=fetch, prepared=prepared)
+        else:
+            discovery = SteamDiscovery(cycle, host_rpc, plan['tags'], free_status=free_status)
         if provider == 'steam':
             from .steam_enrichment import PublicBuilds
             from collect import fetch_engines

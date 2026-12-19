@@ -61,7 +61,12 @@ def prepare(cycle,provider):
     import steam_rankings
     deadline=time.monotonic()+1500
     if provider=='google_play':
-        snapshot,pages=manifest();discovery={'snapshot':snapshot,'pages':pages}
+        if 'PLAY_SNAPSHOT' in os.environ:
+            from .play_inputs import snapshot_info
+            snapshot,pages,_=snapshot_info()
+        else:
+            snapshot,pages=manifest()
+        discovery={'snapshot':snapshot,'pages':pages}
     else:
         _,total=query_page(0)
         discovery={'total':total,'page_size':100,'pages':(total+99)//100}
@@ -71,6 +76,9 @@ def prepare(cycle,provider):
           'discovery':discovery,'retry_discovery':True,'release_search':False,
           'delivery':'artifact-v1'}
     if provider=='steam':plan['tags']=jobs.tags()
+    if provider=='google_play':
+        from .prepared_play import prepare_pages
+        prepare_pages(plan)
     jobs.PLAN.write_text(wire(plan),encoding='utf8')
     print(wire({'phase':'artifact_plan','cycle':cycle,'provider':provider,'pages':discovery['pages']}),flush=True)
 
