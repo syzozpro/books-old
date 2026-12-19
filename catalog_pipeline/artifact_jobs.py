@@ -71,6 +71,9 @@ def prepare(cycle,provider):
           'discovery':discovery,'retry_discovery':True,'release_search':False,
           'delivery':'artifact-v1'}
     if provider=='steam':plan['tags']=jobs.tags()
+    if provider=='google_play':
+        from .prepared_play import prepare_pages
+        prepare_pages(plan)
     jobs.PLAN.write_text(wire(plan),encoding='utf8')
     print(wire({'phase':'artifact_plan','cycle':cycle,'provider':provider,'pages':discovery['pages']}),flush=True)
 

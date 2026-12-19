@@ -1,0 +1,45 @@
+name: Prepared Play live validation
+on:
+  push:
+    branches: [feature/prepared-play-sitemaps]
+    paths: [.github/workflows/prepared-play-validation.yml]
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PLAY_REQUEST_PARALLELISM: '50'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - run: python -m unittest test_play_xml test_google_sitemaps test_supplemental_sitemaps
+      - name: Read sources and verify all encrypted partitions locally
+        run: |
+          python -u - <<'PY'
+          import os, secrets, json, time
+          from catalog_pipeline import artifact_jobs, jobs
+          from catalog_pipeline.prepared_play import read_slot, DIRECTORY
+          os.environ['STEAM_SYNC_TOKEN'] = secrets.token_hex(32)
+          start = time.monotonic()
+          artifact_jobs.prepare(1, 'google_play')
+          plan = jobs.read_plan(1, 'google_play')
+          print('Prepare seconds',time.monotonic()-start)
+          seen = set()
+          entries = 0
+          for slot in range(plan['workers']):
+              part = read_slot(plan, slot, DIRECTORY / f'{slot}.enc')
+              assert not seen.intersection(part)
+              seen.update(part)
+              entries += sum(map(len,part.values()))
+          assert seen == set(range(plan['discovery']['pages']))
+          sources = plan['prepared_play']['sources']
+          assert entries == sources['google_play']['entries'] + sources['appsxray']['added']
+          print('Verified',len(seen),'pages',entries,'entries across all workers')
+          PY
