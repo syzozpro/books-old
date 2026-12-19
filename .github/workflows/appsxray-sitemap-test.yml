@@ -1,0 +1,27 @@
+name: AppsXray sitemap download test
+on:
+  push:
+    branches: [test/appsxray-sitemaps]
+    paths:
+      - .github/workflows/appsxray-sitemap-test.yml
+      - diagnostics/appsxray_sitemaps.py
+      - diagnostics/test_appsxray_sitemaps.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: appsxray-sitemap-test
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify discovery and validation with offline fixtures
+        run: python3 -m unittest -v diagnostics.test_appsxray_sitemaps
+      - name: Check published sitemaps without visiting listings
+        run: python3 -u -m diagnostics.appsxray_sitemaps
