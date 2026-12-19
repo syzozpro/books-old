@@ -97,6 +97,11 @@ jobs:
             sudo apt-get install -y g++ zstd
           fi
           python3 -m pip install --no-cache-dir cryptography==46.0.7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: mbstring
+          coverage: none
       - uses: actions/download-artifact@v4
         with:
           name: ready

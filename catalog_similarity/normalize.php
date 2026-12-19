@@ -4,27 +4,33 @@ declare(strict_types=1);
 // Stream related-export.php rows through the same normalizers as RelatedPool.
 if (PHP_SAPI !== 'cli') exit(1);
 ini_set('display_errors', 'stderr');
-if ($argc !== 2 || !is_dir($argv[1])) {
+if (!in_array($argc,[2,3],true) || !is_dir($argv[1])) {
     fwrite(STDERR, "Usage: php normalize.php SERVER_ROOT < games.ndjson > games.bin\n");
     exit(1);
 }
 require_once $argv[1].'/catalog-migration/related-rank.php';
 require_once $argv[1].'/public_html/chart/similar-games.php';
 
+$profiles=isset($argv[2])?fopen($argv[2],'xb'):null;
 $lineNumber = 0;
 while (($line = fgets(STDIN)) !== false) {
     ++$lineNumber;
     $row = json_decode($line, false, 8, JSON_THROW_ON_ERROR);
-    if (!is_array($row) || count($row) !== 6 || !is_int($row[0]) || $row[0] < 1 || $row[0] > 0xffffffff
+    if (!is_array($row) || count($row) !== 7 || !is_int($row[0]) || $row[0] < 1 || $row[0] > 0xffffffff
         || !in_array($row[1], ['mobile', 'windows'], true) || !is_string($row[2]) || !is_string($row[5])) {
         throw new UnexpectedValueException("Invalid game at line $lineNumber");
     }
-    [$id, $platform, $title, , , $description] = $row;
+    [$id, $platform, $title, $developer, $availability, $description, $package] = $row;
     $words = similar_words($title);
     [$meaningful, $base] = related_title_parts($words);
     $terms = related_text($description);
     $guide = related_guide($title, $description);
 
+    if($profiles){
+        $lineOut=json_encode([$id,$platform,$title,$developer,$availability,$package,$words,$terms,$guide],
+            JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR)."\n";
+        if(fwrite($profiles,$lineOut)!==strlen($lineOut))throw new RuntimeException('Profile write failed');
+    }
     $bytes = pack('V*', $id, $platform === 'windows' ? 1 : 0, $guide ? 1 : 0,
         count($words), count($meaningful), count($base), count($terms));
     foreach ([$words, array_keys($meaningful), $base, $terms] as $list) {
@@ -41,4 +47,5 @@ while (($line = fgets(STDIN)) !== false) {
         $offset += $written;
     }
 }
+if($profiles&&!fclose($profiles))throw new RuntimeException('Profile close failed');
 if (!feof(STDIN) || !fflush(STDOUT)) throw new RuntimeException('Incomplete normalization stream');

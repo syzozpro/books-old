@@ -1,4 +1,4 @@
-"""Build ID-only candidate lists from an authenticated catalog publication."""
+"""Build final ranked matches from an authenticated catalog publication."""
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
@@ -11,6 +11,7 @@ import struct
 import subprocess as sp
 import sys
 import tempfile
+import tarfile
 import time
 from urllib.request import urlopen
 
@@ -60,7 +61,7 @@ def compile_native(name, work):
 def normalize(chunk, work):
     out = chunk.with_suffix('.tokens')
     with chunk.open('rb') as src, out.open('wb') as dest:
-        sp.run(['php', HERE/'normalize.php', work], stdin=src, stdout=dest,
+        sp.run(['php', HERE/'normalize.php', work, out.with_suffix('.profiles')], stdin=src, stdout=dest,
                env={'PATH':os.environ['PATH'], 'LANG':'C.UTF-8'}, check=True)
     chunk.unlink()
     return out
@@ -82,6 +83,23 @@ def pack(exe, work, chunks, count):
                 chunk.result().unlink()
         if child.wait():
             raise RuntimeError('Token packing failed')
+    last = offset = 0
+    with (work/'profiles').open('wb') as profiles, (work/'offsets').open('wb') as offsets:
+        offsets.write(bytes(12))
+        for chunk in chunks:
+            file = chunk.result().with_suffix('.profiles')
+            with file.open('rb') as f:
+                for line in f:
+                    identity = int(line[1:line.index(b',')])
+                    if identity <= last:
+                        raise ValueError('Unsorted profiles')
+                    if identity != last+1:
+                        offsets.seek(identity*12)
+                    offsets.write(struct.pack('<QI',offset,len(line)))
+                    profiles.write(line)
+                    last = identity
+                    offset += len(line)
+            file.unlink()
     with image.open('rb') as src:
         src.seek(-8,2)
         if struct.unpack('<II',src.read())[0] != count:
@@ -92,7 +110,7 @@ def pack(exe, work, chunks, count):
 def prepare(work,build,key):
     file = download(build, 'manifest.bin', os.environ['DIGEST'].lower(), work, key)
     meta = json.loads(file.read_bytes())
-    if (meta['build'] != build or set(meta['matcher']) != FILES or
+    if (meta.get('format') != 2 or meta['build'] != build or set(meta['matcher']) != FILES or
             len(meta['parts']) != int(os.environ['PARTS']) or not meta['count']):
         raise ValueError('Invalid publication')
     for name,body in meta['matcher'].items():
@@ -118,8 +136,34 @@ def prepare(work,build,key):
             chunks.append(pool.submit(normalize,raw,work))
         compressed.unlink()
         image = pack(exe.result(), work, chunks, meta['count'])
-    sp.run(['zstd','-T0','-4',image,'-o',work/'image.zst'],check=True)
+    with sp.Popen(['zstd','-T0','-4','-o',work/'image.zst'],stdin=sp.PIPE) as z:
+        with z.stdin, tarfile.open(fileobj=z.stdin,mode='w|') as archive:
+            for name in sorted(ARCHIVE):
+                archive.add(work/name,arcname=name,recursive=False)
+        if z.wait():
+            raise RuntimeError('Profile compression failed')
     transform(work/'image.zst','ready.bin',key,f'similarity/v1/{build}/ready.bin')
+
+
+ARCHIVE = FILES | {'catalog','profiles','offsets'}
+
+
+def unpack(work):
+    remaining = ARCHIVE.copy()
+    with sp.Popen(['zstd','-dc',work/'image.zst'],stdout=sp.PIPE) as z:
+        with z.stdout, tarfile.open(fileobj=z.stdout, mode='r|') as archive:
+            for obj in archive:
+                if obj.name not in remaining or not obj.isfile() or obj.size < 0:
+                    raise ValueError('Invalid prepared file')
+                remaining.remove(obj.name)
+                path = work/obj.name
+                path.parent.mkdir(parents=True,exist_ok=True)
+                with archive.extractfile(obj) as f, path.open('xb') as target:
+                    shutil.copyfileobj(f,target,1048576)
+            while z.stdout.read(1048576):
+                pass
+        if z.wait() or remaining:
+            raise RuntimeError('Incomplete prepared data')
 
 
 def worker(work,build,key,n):
@@ -128,15 +172,9 @@ def worker(work,build,key,n):
     with ThreadPoolExecutor(1) as pool:
         exe = pool.submit(compile_native,'index',work)
         transform('ready.bin',work/'image.zst',key,f'similarity/v1/{build}/ready.bin',decrypt=True)
-        sp.run(['zstd','-d',work/'image.zst','-o',work/'catalog'],check=True)
-    output = work/'part.gz'
-    print('Running shard',n,'with',CPUS,'threads',flush=True)
-    with sp.Popen([exe.result(),work/'catalog',str(n),str(SHARDS)],stdout=sp.PIPE,
-                  env={**os.environ,'OMP_NUM_THREADS':str(CPUS)}) as child:
-        with child.stdout as src, output.open('wb') as f:
-            sp.run(['gzip','-2c'],stdin=src,stdout=f,check=True)
-        if child.wait():
-            raise RuntimeError('Candidate compilation failed')
+        unpack(work)
+    from catalog_similarity.worker import score
+    output = score(work,exe.result(),n,SHARDS,CPUS)
     name = f'part-{n}.bin'
     transform(output,name,key,f'similarity/v1/{build}/{name}')
 
