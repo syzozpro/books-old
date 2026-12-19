@@ -23,7 +23,7 @@ class SitemapTest(unittest.TestCase):
         self.responses = {
             'first': index('nested', 'second'),
             'nested': index('second', 'first'),
-            'second': gzip.compress(f'<urlset><url><loc>{ORIGIN}/app/test</loc></url></urlset>'.encode()),
+            'second': gzip.compress(f'<urlset><url><loc>{ORIGIN}/app/com.test</loc></url></urlset>'.encode()),
         }
 
     def fetch(self, url):
@@ -64,6 +64,19 @@ class SitemapTest(unittest.TestCase):
     def test_developer_and_static_files_excluded(self):
         self.assertFalse(self.run_check([ORIGIN + '/sitemap-developers.xml', ORIGIN + '/sitemap.xml']))
         self.assertFalse(self.calls)
+
+    def test_package_totals_across_files(self):
+        paths = ['com%2Etest', 'com.test/', 'com.Test', 'com.test?x=1', 'bad', 'app/path', 'x.' + 'y'*249]
+        entries = ''.join(f'<url><loc>{ORIGIN}/app/{p}</loc></url>' for p in paths)
+        self.responses['nested'] = f'<urlset>{entries}</urlset>'.encode()
+        with TemporaryDirectory() as tmp:
+            summary = Path(tmp) / 'report'
+            with patch.dict('os.environ', {'GITHUB_STEP_SUMMARY': str(summary)}):
+                self.assertTrue(audit([sitemap('first')], self.fetch, lambda _: None))
+            result = summary.read_text()
+            self.assertIn('App and game URL entries: 8. Valid package entries: 5.', result)
+            self.assertIn('Unique package IDs: 2. Duplicate entries: 3. Invalid package IDs: 3.', result)
+            self.assertNotIn('com.test', result)
 
     def test_partial_or_invalid(self):
         for body in (b'<html/>', b'<urlset>', self.responses['second'][:-5],
