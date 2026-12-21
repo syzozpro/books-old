@@ -13,6 +13,7 @@
 #include <vector>
 #include <unordered_set>
 #include <span>
+#include "stores.hpp"
 using namespace std;
 using U=uint32_t;
 using Words=span<const U>;
@@ -24,7 +25,7 @@ struct Game{
 struct Table{
     vector<U> raw;
     vector<Game> game;
-    vector<array<double,2>> weights;
+    vector<StoreWeights> weights;
     vector<U> freq;
     explicit Table(const char *file){
         ifstream f(file,ios::binary|ios::ate);
@@ -33,10 +34,11 @@ struct Table{
         raw.resize(n/4);f.seekg(0);
         if(!f.read((char*)raw.data(),n))throw runtime_error("short image");
         size_t nw=raw.back(),count=raw[raw.size()-2];
-        if(!nw||nw*4+2>raw.size())throw runtime_error("bad dictionary");
-        size_t end=raw.size()-2-4*nw;
+        size_t dictionary=nw*sizeof(StoreWeights)/sizeof(U);
+        if(!nw||dictionary+2>raw.size())throw runtime_error("bad dictionary");
+        size_t end=raw.size()-2-dictionary;
         weights.resize(nw);freq.resize(nw);
-        memcpy(weights.data(),raw.data()+end,nw*16);
+        memcpy(weights.data(),raw.data()+end,nw*sizeof(StoreWeights));
         size_t p=0;
         while(p<end){
             if(end-p<7)throw runtime_error("bad record");
@@ -46,7 +48,7 @@ struct Table{
                 p+=k;return Words(raw.data()+p-k,k);
             };
             Game g{r[0],r[1],r[2],take(r[3]),take(r[4]),take(r[5]),take(r[6]),log(double(max(24u,r[6])))};
-            if(g.store>1||g.text.size()>100||(!game.empty()&&g.id<=game.back().id))throw runtime_error("invalid row");
+            if(g.store>=store_count||g.text.size()>100||(!game.empty()&&g.id<=game.back().id))throw runtime_error("invalid row");
             for(auto w:g.text)freq.at(w)++;
             game.push_back(g);
         }
@@ -67,7 +69,7 @@ struct Index{
     // Only very common tokens can enter a high-coverage match with
     // fewer than two distinctive terms. No stop-word cutoff is used.
     struct Broad{ List all,prefix; };
-    unordered_map<U,Broad> common[2];
+    unordered_map<U,Broad> common[store_count];
     bool broad(U w,U store)const{return t.weights[w][store]<=log(100.)+1.000001;}
     U common_words(const Game& g,U store,U *out)const{
         U n=0;
@@ -172,7 +174,7 @@ struct Query{
             // For a high-coverage pair with <2 distinctive words the
             // shorter row must share at least copy_min(shorter)-1 common
             // words. Its prefix must therefore intersect the longer row.
-            if(g.text.size()>=8)for(U store=0;store<2;store++){
+            if(g.text.size()>=8)for(U store=0;store<store_count;store++){
                 U v[100],n=x.common_words(g,store,v);
                 if(n<7)continue;
                 U p=x.prefix(v,n,g.text.size());

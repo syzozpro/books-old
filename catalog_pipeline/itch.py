@@ -189,12 +189,16 @@ class Collector:
         self.next = time.monotonic() + random.random() * self.delay
         self.stopped = threading.Event()
         self.throttles = 0
+        self.deadline = float('inf')
 
     def page(self, url):
         # One network lane per job. A throttle must also pause every waiting
         # thread. Parsing runs outside the lock.
         with self.lock:
             for attempt in range(4):
+                if max(self.next, time.monotonic()) >= self.deadline:
+                    self.stopped.set()
+                    return None
                 if self.stopped.wait(max(0, self.next - time.monotonic())):
                     return None
                 self.next = time.monotonic() + self.delay

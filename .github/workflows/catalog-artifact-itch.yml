@@ -1,0 +1,118 @@
+name: itch.io artifact catalog
+run-name: itch.io catalog · cycle ${{ inputs.cycle }} · ${{ inputs.ticket }}
+on:
+  workflow_dispatch:
+    inputs:
+      cycle:
+        type: string
+        required: true
+      ticket:
+        type: string
+        required: true
+      map_number:
+        type: string
+        default: '1'
+      offset:
+        type: string
+        default: '0'
+      refresh:
+        type: string
+        default: '[]'
+permissions:
+  contents: read
+concurrency:
+  group: catalog-itch
+  cancel-in-progress: false
+env:
+  CYCLE: ${{ inputs.cycle }}
+  TICKET: ${{ inputs.ticket }}
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    outputs:
+      slots: ${{ steps.plan.outputs.slots }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q -r requirements-itch.txt
+      - run: python -m unittest test_itch test_itch_cycle
+      - id: plan
+        env:
+          MAP_NUMBER: ${{ inputs.map_number }}
+          OFFSET: ${{ inputs.offset }}
+          REFRESH: ${{ inputs.refresh }}
+        run: python -m catalog_pipeline.itch_cycle plan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: itch-input
+          path: plan.json
+          overwrite: true
+          retention-days: 2
+          if-no-files-found: error
+  collect:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      max-parallel: 60
+      matrix:
+        slot: ${{ fromJSON(needs.prepare.outputs.slots) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      SLOT: ${{ matrix.slot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q -r requirements-itch.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: itch-input
+      - run: python -m catalog_pipeline.itch_cycle collect
+      - run: python -m catalog_pipeline.itch_cycle seal
+        env:
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: itch-cycle-slot-${{ matrix.slot }}
+          path: slot-${{ matrix.slot }}.enc
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+  finish:
+    needs: collect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q -r requirements-itch.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: itch-input
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: itch-cycle-slot-*
+          merge-multiple: true
+      - run: python -m catalog_pipeline.itch_cycle finish
+        env:
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: itch-cycle-result
+          path: catalog.enc
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
