@@ -84,6 +84,25 @@ class ItchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'does not match'):
             itch_report.measure(encrypted=False)
 
+    def test_retry_only_unresolved(self):
+        with patch.object(itch, 'sitemap', side_effect=[
+            (['https://itch.io/sitemaps/games.xml'], 1, 1), ([URL, URL+'2', URL+'3'], 1, 1)
+        ]):
+            itch.discover(3, 1, -1)
+        with gzip.open('plan/0.gz', 'rt') as f:
+            urls = f.read().splitlines()
+        with gzip.open('prior.gz', 'wb') as rows:
+            for url, kind in zip(urls, ['game', 'deferred', 'non_game']):
+                rows.write(itch.encode(dict(source=url, state=kind, record={'title':'preserved'})))
+        with patch.object(itch.Collector, 'fetch', return_value=('non_game', None)) as fetch:
+            itch.work(0, 10, previous='prior.gz')
+            fetch.assert_called_once_with(urls[1])
+        with gzip.open('0.jsonl.gz') as rows:
+            result = [json.loads(line) for line in rows]
+        self.assertEqual(result[0]['record']['title'], 'preserved')
+        self.assertEqual([r['source'] for r in result], urls)
+        self.assertEqual(result[1]['state'], 'non_game')
+
     @patch('catalog_pipeline.itch_feed.time.sleep')
     def test_rss(self, sleep):
         def rss(*links):

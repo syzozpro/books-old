@@ -54,6 +54,14 @@ shard also contains its source URLs and outcomes, with context
 
 ## Larger runs
 
+Within the two-day artifact window, supply the previous run ID to retry only
+unresolved URLs. This reuses the exact plan, ignoring new sample, slot and part
+settings. The previous run must have uploaded every shard.
+
+```sh
+gh workflow run catalog-itch.yml --ref main -f previous_run=RUN_ID
+```
+
 A sample uses `part=-1`. For a complete partition, select a number 0 through 255.
 This ignores the sample count. Each URL is assigned by the first SHA-256 byte
 modulo 256. Every partition is a separate manual dispatch and scans the current

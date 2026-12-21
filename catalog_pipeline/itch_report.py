@@ -114,9 +114,13 @@ def publish(report):
 if __name__ == '__main__':
     if sys.argv[1] == 'seal':
         envelope(int(os.environ['SLOT']))
+    elif sys.argv[1] == 'restore':
+        slot = int(os.environ['SLOT'])
+        transform(f'{slot}.enc', 'previous.gz', os.environ['ARTIFACT_KEY'],
+                  f"itch/{int(os.environ['PREVIOUS_RUN'])}/{slot}", decrypt=True)
     elif sys.argv[1] == 'report':
         publish(measure())
     elif sys.argv[1] == 'feed':
         publish(measure(encrypted=False))
     else:
-        raise SystemExit('Expected seal or report')
+        raise SystemExit('Expected seal, restore, report or feed')

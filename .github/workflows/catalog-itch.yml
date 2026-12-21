@@ -3,6 +3,10 @@ run-name: itch.io catalog · part ${{ inputs.part }} · ${{ inputs.slots }} jobs
 on:
   workflow_dispatch:
     inputs:
+      previous_run:
+        description: Optional run ID to reuse its plan and retry unresolved projects only
+        type: string
+        required: false
       sample:
         description: Random project count for the size test
         type: number
@@ -21,6 +25,9 @@ on:
         default: 50
 permissions:
   contents: read
+  actions: read
+env:
+  PREVIOUS_RUN: ${{ inputs.previous_run }}
 concurrency:
   group: catalog-itch
   cancel-in-progress: false
@@ -39,6 +46,13 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -q -r requirements-itch.txt
       - run: python -m unittest test_itch
+      - uses: actions/download-artifact@v4
+        if: inputs.previous_run != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.previous_run }}
+          name: itch-plan
+          path: plan
       - id: plan
         env:
           SLOTS: ${{ inputs.slots }}
@@ -75,6 +89,17 @@ jobs:
         with:
           name: itch-plan
           path: plan
+      - uses: actions/download-artifact@v4
+        if: inputs.previous_run != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.previous_run }}
+          name: itch-shard-${{ matrix.slot }}
+      - name: Verify previous encrypted result
+        if: inputs.previous_run != ''
+        env:
+          ARTIFACT_KEY: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.itch_report restore
       - name: Collect public metadata
         env:
           WORKERS: ${{ inputs.workers }}

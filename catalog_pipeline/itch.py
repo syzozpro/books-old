@@ -246,18 +246,34 @@ def encode(row):
     return (json.dumps(row, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
 
 
-def work(slot, workers, folder=Path('plan')):
+def work(slot, workers, folder=Path('plan'), previous=None):
     if not 1 <= workers <= 50:
         raise ValueError('Invalid worker count')
     slots = json.loads((folder / 'info.json').read_text())['slots']
     with gzip.open(folder / f'{slot}.gz', 'rt') as f:
         urls = f.read().splitlines()
+    saved = {}
+    if previous:
+        with gzip.open(previous, 'rb') as prior:
+            for url, line in zip(urls, prior, strict=True):
+                row = json.loads(line)
+                if row['source'] != url:
+                    raise ValueError('Prior shard belongs to a different plan')
+                if row['state'] in ('game', 'non_game'):
+                    saved[url] = row
+    print(f'{len(saved)} reused, {len(urls)-len(saved)} remaining', flush=True)
     counts = Counter()
     collector = Collector(slots)
     with ThreadPoolExecutor(workers) as pool, gzip.open(f'{slot}.jsonl.gz', 'wb', compresslevel=6) as out:
-        for i, (kind, record) in enumerate(pool.map(collector.fetch, urls), 1):
-            counts[kind] += 1
-            out.write(encode({'source': urls[i-1], 'state': kind, 'record': record}))
+        pending = pool.map(collector.fetch, (url for url in urls if url not in saved))
+        for i, url in enumerate(urls, 1):
+            if url in saved:
+                row = saved[url]
+            else:
+                kind, record = next(pending)
+                row = {'source': url, 'state': kind, 'record': record}
+            counts[row['state']] += 1
+            out.write(encode(row))
             if i % 100 == 0:
                 print(i, dict(counts), flush=True)
     print(json.dumps(dict(counts, rate_limits=collector.throttles)))
@@ -267,12 +283,23 @@ if __name__ == '__main__':
     import sys
     if sys.argv[1] == 'plan':
         slots = int(os.environ['SLOTS'])
-        info = discover(int(os.environ['SAMPLE']), slots, int(os.environ['PART']))
+        previous = os.getenv('PREVIOUS_RUN')
+        if previous:
+            path = Path('plan/info.json')
+            info = json.loads(path.read_text())
+            slots = info['slots']
+            if not previous.isdigit() or not 1 <= slots <= 60:
+                raise ValueError('Invalid previous plan')
+            info['previous_run'] = previous
+            path.write_text(json.dumps(info))
+        else:
+            info = discover(int(os.environ['SAMPLE']), slots, int(os.environ['PART']))
         if info['unique_urls'] < 2000000:
             raise ValueError('Unexpected decline in public sitemap coverage')
         with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
             print('slots=' + json.dumps(list(range(slots))), file=f)
     elif sys.argv[1] == 'work':
-        work(int(os.environ['SLOT']), int(os.environ['WORKERS']))
+        work(int(os.environ['SLOT']), int(os.environ['WORKERS']),
+             previous='previous.gz' if os.getenv('PREVIOUS_RUN') else None)
     else:
         raise SystemExit('Expected plan or work')
