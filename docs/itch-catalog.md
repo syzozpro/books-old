@@ -1,5 +1,16 @@
 # Measuring the itch.io catalog
 
+For recent listings run **itch.io newest games feed**. It reads the official
+[RSS feed](https://itch.io/docs/api/overview) sequentially, deduplicates by
+project URL, and indexes summaries. It never fetches individual projects.
+Use `gh workflow run catalog-itch-feed.yml --ref main -f pages=10`.
+The feed stops on repeated pages or persistent HTTP errors and marks partial
+runs incomplete. A creator slug is a URL component, not a verified display name.
+Publication and creation dates are distinct from a release date.
+The tested browse window ends at page 200. This source cannot backfill the entire catalog.
+
+## Full project sampling
+
 Run **itch.io catalog measurement** manually from Actions in the default branch.
 The workflow has no cron, server calls, or upload to the production database.
 It reads the public sitemap index and downloads project HTML only.

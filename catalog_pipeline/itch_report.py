@@ -49,10 +49,15 @@ def build(db, plan, encrypted):
                         continue
                     r = row['record']
                     data = encode(r)
-                    if not db.execute('INSERT OR IGNORE INTO games VALUES(?,?)', (r['id'], data)).rowcount:
+                    # RSS entries are already deduplicated by canonical URL.
+                    # A generated SQLite rowid stays local and never becomes an itch ID.
+                    game_id = None if info.get('source') == 'newest RSS' else r['id']
+                    cursor = db.execute('INSERT OR IGNORE INTO games VALUES(?,?)', (game_id, data))
+                    if not cursor.rowcount:
                         continue
                     db.execute('INSERT INTO search(rowid,title,developer,tags,description) VALUES(?,?,?,?,?)',
-                               (r['id'], r['title'], r['developer'], ' '.join(r['tags']), r['description']))
+                               (cursor.lastrowid, r['title'], r.get('developer') or r.get('creator_slug'),
+                                ' '.join(r.get('tags', [])), r.get('description') or r.get('summary')))
                     games.write(data)
                     coverage.update(k for k, value in r.items() if value is not None and value != [])
                     raw += len(data)
@@ -84,8 +89,13 @@ def publish(report):
     classified = counts.get('game', 0) + counts.get('non_game', 0)
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
         print('## itch.io catalog measurement', file=out)
-        print(f"{info['sitemaps']} sitemaps · {info['unique_urls']:,} unique URLs · "
-              f"{info['selected']:,} selected · {classified:,} classified · {n:,} unique games\n", file=out)
+        if 'source' in info:
+            print(f"Newest RSS · {info['pages']}/{info['pages_requested']} pages · "
+                  f"{info['requests']} requests · {info['rate_limits']} rate limits · {n:,} unique URLs\n", file=out)
+            print('Listing summaries only. No numeric game IDs or full game descriptions.\n', file=out)
+        else:
+            print(f"{info['sitemaps']} sitemaps · {info['unique_urls']:,} unique URLs · "
+                  f"{info['selected']:,} selected · {classified:,} classified · {n:,} unique games\n", file=out)
         print('| Format | Bytes measured | Bytes per game | GiB per million games |',
               '|---|---:|---:|---:|', sep='\n', file=out)
         if n:
@@ -97,7 +107,7 @@ def publish(report):
             print(f'- {k} · {v:,}', file=out)
     if n:
         envelope('games')
-    if not n or classified < info['selected'] * .8:
+    if not n or classified < info['selected'] * .8 or info.get('status','complete') != 'complete':
         raise SystemExit('Insufficient project coverage. Inspect report.json before scaling.')
 
 
@@ -106,5 +116,7 @@ if __name__ == '__main__':
         envelope(int(os.environ['SLOT']))
     elif sys.argv[1] == 'report':
         publish(measure())
+    elif sys.argv[1] == 'feed':
+        publish(measure(encrypted=False))
     else:
         raise SystemExit('Expected seal or report')
