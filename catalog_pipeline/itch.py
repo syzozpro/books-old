@@ -1,6 +1,7 @@
 """Public itch.io project discovery and game-only metadata collection."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from email.utils import parsedate_to_datetime
 import gzip
 from hashlib import sha256
 import json
@@ -20,7 +21,16 @@ ROOT = 'https://itch.io/sitemap.xml'
 MAP = re.compile(r'https://itch\.io/sitemaps/games(?:_[0-9]+)?\.xml')
 PROJECT = re.compile(r'https://[a-zA-Z0-9_-]+\.itch\.io/[a-zA-Z0-9_-]+/?')
 HEADERS = {'User-Agent': 'SyzozCatalog/1.0 (+https://syzoz.com)', 'Accept-Language': 'en'}
-PARTS = 32
+PARTS = 256
+
+
+def cooldown(response, attempt):
+    retry = response.headers.get('Retry-After', '').strip()
+    try:
+        seconds = float(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time()
+    except (TypeError, ValueError, OverflowError):
+        seconds = 0
+    return max(seconds, 60 + 15 * attempt) + random.uniform(0, 6)
 
 
 def get(url, limit, timeout=18):
@@ -55,22 +65,21 @@ def sitemap(url):
             print('Retrying sitemap', url, type(error).__name__, getattr(response, 'status_code', ''), flush=True)
             delay = 3 * 2**attempt
             if response is not None and response.status_code == 429:
-                retry = response.headers.get('Retry-After', '')
-                delay = max(60, int(retry) if retry.isdigit() else 60)
+                delay = cooldown(response, attempt)
             time.sleep(delay)
 
 
 def discover(size, slots, part, folder=Path('plan')):
     if not 1 <= slots <= 60 or not -1 <= part < PARTS:
         raise ValueError('Invalid matrix or partition')
-    if part == -1 and not slots <= size <= 120000:
-        raise ValueError('Sample size must be between the slot count and 120000')
+    if part == -1 and not slots <= size <= 12000:
+        raise ValueError('Sample size must be between the slot count and 12000')
     maps = sorted({u for u in sitemap(ROOT)[0] if MAP.fullmatch(u)})
     if not maps:
         raise ValueError('Project sitemap list missing')
     unique = set()
     counts = Counter(sitemaps=len(maps))
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(1) as pool:
         for urls, raw, packed in pool.map(sitemap, maps):
             counts.update(entries=len(urls), xml_bytes=raw, xml_gzip_bytes=packed)
             for url in urls:
@@ -175,26 +184,44 @@ def parse(url, raw):
 class Collector:
     """Space requests across the matrix, including redirects and retries."""
     def __init__(self, slots):
-        self.delay = slots / 12
+        self.delay = slots / 3
         self.lock = threading.Lock()
         self.next = time.monotonic() + random.random() * self.delay
         self.stopped = threading.Event()
+        self.throttles = 0
+
+    def page(self, url):
+        # One network lane per job. A throttle must also pause every waiting
+        # thread. Parsing runs outside the lock.
+        with self.lock:
+            for attempt in range(4):
+                if self.stopped.wait(max(0, self.next - time.monotonic())):
+                    return None
+                self.next = time.monotonic() + self.delay
+                try:
+                    return get(url, 6_000_000)
+                except requests.HTTPError as exc:
+                    if exc.response.status_code != 429:
+                        raise
+                    self.throttles += 1
+                    delay = cooldown(exc.response, attempt)
+                    if attempt == 3 or delay > 600:
+                        self.stopped.set()
+                        raise
+                    self.next = time.monotonic() + delay
+                    print(f'HTTP 429. Waiting {delay:.1f}s before retry.', flush=True)
 
     def fetch(self, url):
         for attempt in range(3):
             if not PROJECT.fullmatch(url):
                 return 'external_redirect', None
-            with self.lock:
-                if self.stopped.wait(max(0, self.next - time.monotonic())):
-                    return 'deferred', None
-                self.next = time.monotonic() + self.delay
             try:
-                raw = get(url, 6_000_000)
+                raw = self.page(url)
+                if raw is None:
+                    return 'deferred', None
             except requests.HTTPError as exc:
                 response = exc.response
                 status = response.status_code
-                if status == 429:
-                    self.stopped.set()
                 if status in (301, 302, 307, 308) and attempt < 2:
                     url = urljoin(url, response.headers.get('Location', ''))
                     continue
@@ -233,7 +260,7 @@ def work(slot, workers, folder=Path('plan')):
             out.write(encode({'source': urls[i-1], 'state': kind, 'record': record}))
             if i % 100 == 0:
                 print(i, dict(counts), flush=True)
-    print(json.dumps(counts))
+    print(json.dumps(dict(counts, rate_limits=collector.throttles)))
 
 
 if __name__ == '__main__':

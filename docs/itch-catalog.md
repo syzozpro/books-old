@@ -5,13 +5,14 @@ The workflow has no cron, server calls, or upload to the production database.
 It reads the public sitemap index and downloads project HTML only.
 
 ```sh
-gh workflow run catalog-itch.yml --ref main -f sample=1200 -f part=-1 -f slots=60 -f workers=50
+gh workflow run catalog-itch.yml --ref main -f sample=180 -f part=-1 -f slots=60 -f workers=50
 ```
 
-With these inputs each collector gets 20 distinct project URLs. The thread pool
-allows up to 50 workers per job. The request pacer spreads starts across the
-matrix at about 12 requests per second overall with every job active.
-An HTTP 429 stops new requests in the affected job and records deferred rows.
+With these inputs each collector gets three distinct project URLs. The thread pool
+allows up to 50 workers per job. One network lane per job spreads starts across
+the matrix at about three requests per second overall with every job active.
+An HTTP 429 pauses the entire job, respecting Retry-After. Persistent throttling
+stops requests in that job and records deferred rows.
 
 The plan uses a fixed seed and a sorted list of unique URLs. An identical list
 produces identical assignments. Project classification uses the top breadcrumb
@@ -42,9 +43,9 @@ shard also contains its source URLs and outcomes, with context
 
 ## Larger runs
 
-A sample uses `part=-1`. For a complete partition, select a number 0 through 31.
+A sample uses `part=-1`. For a complete partition, select a number 0 through 255.
 This ignores the sample count. Each URL is assigned by the first SHA-256 byte
-modulo 32. Every partition is a separate manual dispatch and scans the current
+modulo 256. Every partition is a separate manual dispatch and scans the current
 sitemaps. Running all partitions over changing sitemaps does not give an atomic
 snapshot. Keep each plan and encrypted result before artifact expiry and
 reconcile changes, deferred requests and duplicate game IDs before any import.

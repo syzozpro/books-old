@@ -88,8 +88,21 @@ class ItchTests(unittest.TestCase):
         collector = itch.Collector(1)
         response = itch.requests.Response()
         response.status_code = 429
-        with patch.object(itch, 'get', side_effect=itch.requests.HTTPError(response=response)) as request:
+        response.headers['Retry-After'] = '240'
+        with patch.object(itch, 'get', side_effect=itch.requests.HTTPError(response=response)) as request, \
+                patch.object(collector.stopped, 'wait', side_effect=lambda _: collector.stopped.is_set()) as wait:
             self.assertEqual(collector.fetch(URL)[0], 'http_429')
+            self.assertGreater(wait.call_args.args[0], 239)
             self.assertEqual(collector.fetch(URL)[0], 'deferred')
             self.assertEqual(collector.fetch('https://outside.example/project')[0], 'external_redirect')
-            request.assert_called_once()
+            self.assertEqual(request.call_count, 4)
+
+    def test_recovers(self):
+        collector = itch.Collector(1)
+        response = itch.requests.Response()
+        response.status_code = 429
+        with patch.object(itch, 'get', side_effect=[itch.requests.HTTPError(response=response), GAME]), \
+                patch.object(collector.stopped, 'wait', return_value=False) as wait:
+            self.assertEqual(collector.fetch(URL)[0], 'game')
+            self.assertGreater(wait.call_args.args[0], 59)
+            self.assertFalse(collector.stopped.is_set())
