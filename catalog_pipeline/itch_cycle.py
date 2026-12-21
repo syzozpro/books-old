@@ -22,7 +22,7 @@ SLOTS = 60
 def plan(page, offset, refresh):
     if page < 1 or offset < 0 or not isinstance(refresh, list) or len(refresh) > SLOTS:
         raise ValueError('Bad cursor or refresh list')
-    if any(not isinstance(u, str) or not PROJECT.fullmatch(u) for u in refresh):
+    if any(not isinstance(u, str) or len(u)>1024 or not PROJECT.fullmatch(u) for u in refresh):
         raise ValueError('Invalid project URL')
     result = dict(cursor=[page, offset], next_cursor=[page, offset], urls=[], refresh=refresh)
     try:
@@ -34,7 +34,7 @@ def plan(page, offset, refresh):
             page, offset = 1, 0
         urls = sitemap(maps[page-1])[0]
         stop = min(offset + SLOTS, len(urls))
-        result['urls'] = [u.rstrip('/') for u in urls[offset:stop] if PROJECT.fullmatch(u)]
+        result['urls'] = [u.rstrip('/') for u in urls[offset:stop] if len(u)<=1024 and PROJECT.fullmatch(u)]
         result['next_cursor'] = [page, stop] if stop < len(urls) else [page % len(maps) + 1, 0]
     except (RuntimeError, ValueError):
         print('Sitemap unavailable. Retaining cursor and continuing listing collection.')
@@ -52,7 +52,8 @@ def listing_cards(html):
         title = text('.game_title a')
         creator = text('.game_author a')
         identity = card['data-game_id']
-        if not (title and creator and PROJECT.fullmatch(url) and re.fullmatch(r'[1-9]\d{0,9}', identity)):
+        if not (title and creator and len(url)<=1024 and PROJECT.fullmatch(url)
+                and re.fullmatch(r'[1-9][0-9]{0,9}', identity) and int(identity)<=4294967295):
             continue
         image = card.select_one('.game_thumb img')
         genre = text('.game_genre')
@@ -76,6 +77,18 @@ def collect(p, slot, client):
     suffix = '' if number == 1 else f'?page={number}'
     counts = Counter()
     retry, records = [], []
+    # Spend the bounded request window on actual descriptions and media first.
+    # Keep the same pacing and shared per-worker cooldown for the optional feeds.
+    for url in dict.fromkeys(p['refresh'][slot::SLOTS] + p['urls'][slot::SLOTS]):
+        state, row = client.fetch(url)
+        counts[state] += 1
+        if state == 'game':
+            if len(row['url'])<=1024 and 0<row['id']<=4294967295:
+                records.append(row)
+            else:
+                counts['invalid_project'] += 1
+        elif state not in ('non_game', 'http_404', 'http_410'):
+            retry.append(url)
     try:
         raw = client.page(route + suffix)
         cards = list(listing_cards(raw)) if raw else []
@@ -98,13 +111,6 @@ def collect(p, slot, client):
                     if extra.get(k):
                         card[k] = extra[k]
             records.append(card)
-    for url in dict.fromkeys(p['urls'][slot::SLOTS] + p['refresh'][slot::SLOTS]):
-        state, row = client.fetch(url)
-        counts[state] += 1
-        if state == 'game':
-            records.append(row)
-        elif state not in ('non_game', 'http_404', 'http_410'):
-            retry.append(url)
     counts['rate_limits'] = client.throttles
     return dict(slot=slot, counts=dict(counts), retry=retry, records=records)
 

@@ -34,3 +34,16 @@ class Cycle(unittest.TestCase):
         shard = collect(dict(cursor=[1,0],urls=[URL],refresh=[URL]),0,c)
         self.assertEqual(shard['retry'],[URL])
         self.assertFalse(shard['records'])
+
+    def test_refresh_first_when_listings_throttled(self):
+        c = Mock(throttles=1)
+        c.page.return_value = None
+        refresh = 'https://studio.itch.io/known'
+        c.fetch.side_effect = [('game',dict(id=9,title='Known',url=refresh)),('deferred',None)]
+        shard = collect(dict(cursor=[1,0],urls=[URL],refresh=[refresh]),0,c)
+        self.assertEqual(c.method_calls[0].args,(refresh,))
+        self.assertEqual(shard['records'][0]['id'],9)
+        self.assertEqual(shard['retry'],[URL])
+        self.assertEqual(shard['counts']['pages_missing'],1)
+        with self.assertRaises(ValueError):
+            plan(1,0,[refresh+'x'*1024])
