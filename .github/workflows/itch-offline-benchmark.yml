@@ -1,0 +1,63 @@
+name: Offline catalog benchmark
+on:
+  push:
+    branches: [bench/itch-offline-5000]
+    paths:
+      - .github/workflows/itch-offline-benchmark.yml
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Prepare pinned dependencies
+        run: python -m pip install --quiet -r requirements-itch.txt
+      - name: Verify benchmark sources and runner
+        run: |
+          python -V
+          nproc
+          sha256sum --check <<'SUMS'
+          d0ef7166469aac409a0445e2f3e71bf2bc53c1498a7ca4d51b5fe4f9b5bec334  bench_itch_local.py
+          625d007d2eb89f1f7e65bbbcf54c6e48db17185d7e6b9b424545428711c7ab90  catalog_pipeline/itch_backfill.py
+          SUMS
+      - name: Three offline trials of 20 processes and 50 calls over five rounds
+        shell: bash
+        run: |
+          set -euo pipefail
+          guard=$(mktemp -d)
+          cat > "$guard/sitecustomize.py" <<'PY'
+          import socket
+          import sys
+          def offline(event, args):
+              if event == 'socket.getaddrinfo' or (event == 'socket.__new__' and args[1] != socket.AF_UNIX):
+                  raise RuntimeError('Only local socket pairs are allowed')
+          sys.addaudithook(offline)
+          PY
+          export PYTHONPATH="$guard"
+          for trial in 1 2 3; do
+            python bench_itch_local.py --five-rounds | tee -a "$guard/results.jsonl"
+          done
+          python - "$guard/results.jsonl" <<'PY'
+          import json, os, statistics, sys
+          with open(sys.argv[1]) as f:
+              runs = [json.loads(line) for line in f]
+          assert len(runs) == 3
+          assert all(r['processes'] == 20 and r['verified'] == 5000 and r['peaks'] == [1000]*5 for r in runs)
+          medians = {k:statistics.median(r[k] for r in runs)
+                     for k in ('startup_s','processing_s','total_s','rows_per_second')}
+          print('MEDIANS',json.dumps(medians))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as out:
+              print('### Offline benchmark · synthetic data only', file=out)
+              print('Verified 15,000 records across three trials. Each trial ran five rounds of 1,000 simultaneous local calls.',file=out)
+              print('|Trial|Startup (s)|Processing (s)|Total (s)|Records/s|',file=out)
+              print('|---|---:|---:|---:|---:|',file=out)
+              for i,row in enumerate(runs+[medians]):
+                  print('',i+1 if i<3 else 'Median',*(row[k] for k in medians),'',sep='|',file=out)
+          PY
