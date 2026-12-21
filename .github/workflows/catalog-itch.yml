@@ -1,0 +1,128 @@
+name: itch.io catalog measurement
+run-name: itch.io catalog · part ${{ inputs.part }} · ${{ inputs.slots }} jobs
+on:
+  workflow_dispatch:
+    inputs:
+      sample:
+        description: Random project count for the size test
+        type: number
+        default: 1200
+      part:
+        description: "-1 for a size test, or a full catalog partition from 0 to 31"
+        type: number
+        default: -1
+      slots:
+        description: Collector jobs (1–60)
+        type: number
+        default: 60
+      workers:
+        description: Worker ceiling per job (1–50), with paced requests
+        type: number
+        default: 50
+permissions:
+  contents: read
+concurrency:
+  group: catalog-itch
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      slots: ${{ steps.plan.outputs.slots }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q -r requirements-itch.txt
+      - run: python -m unittest test_itch
+      - id: plan
+        env:
+          SLOTS: ${{ inputs.slots }}
+          SAMPLE: ${{ inputs.sample }}
+          PART: ${{ inputs.part }}
+        run: python -m catalog_pipeline.itch plan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: itch-plan
+          path: plan/
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+  collectors:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 60
+      matrix:
+        slot: ${{ fromJSON(needs.prepare.outputs.slots) }}
+    env:
+      SLOT: ${{ matrix.slot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q -r requirements-itch.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: itch-plan
+          path: plan
+      - name: Collect public metadata
+        env:
+          WORKERS: ${{ inputs.workers }}
+        run: python -m catalog_pipeline.itch work
+      - name: Protect shard
+        env:
+          ARTIFACT_KEY: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.itch_report seal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: itch-shard-${{ matrix.slot }}
+          path: ${{ matrix.slot }}.enc
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+  measure:
+    needs: collectors
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q -r requirements-itch.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: itch-plan
+          path: plan
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: itch-shard-*
+          merge-multiple: true
+      - name: Verify every assignment and measure storage
+        env:
+          ARTIFACT_KEY: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.itch_report report
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: itch-measurement
+          path: |
+            report.json
+            games.enc
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
