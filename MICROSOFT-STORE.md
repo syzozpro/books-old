@@ -47,6 +47,19 @@ loop or starts a production index build.
 
 ## Recovery
 
+The daily US chart refresh runs independently from catalog publication.
+Use `python microsoft_base_sync.py --ratings` to stage only. The private host
+needs the Microsoft history schema and loader before the initial paused
+`--ratings --apply` run. The regular cron command adds `--scheduled`, checks
+the pause flag and defers writes during indexing. Repeated calls attach
+to the same daily ticket. A new UTC day starts a fresh observation.
+
+The five US lists cover only positions exposed on each public page.
+Absent or malformed pages leave that chart's last valid day intact.
+Weekly and monthly counts are rolling Microsoft values where provided.
+They cannot reconstruct past daily values. Only the current game snapshot
+is refreshed, so discovery of new product IDs remains a separate task.
+
 - Retry the same command after an interrupted delivery. The private ticket tracks the active run.
   One host job can run at a time. A failed GitHub job or three failed delivery attempts
   archive the ticket. An unconfirmed dispatch is recorded separately.

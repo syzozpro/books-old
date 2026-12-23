@@ -38,6 +38,16 @@ STATE = BASE/'current.json'
 def setup(gh,key):
     if STATE.exists():
         current = json.loads(STATE.read_text())
+        if args.ratings and not current.get('applied') and current['time']//86400 < int(time.time())//86400:
+            # A terminal failed run must not block all subsequent days. Preserve its
+            # receipts for diagnosis. Never replace a live or unconfirmed dispatch.
+            if current.get('run'):
+                status=retry_read(lambda:gh.call('GET','/actions/runs/'+str(current['run'])))
+                if (status['status']=='completed' and status['conclusion']!='success'
+                        and status['head_sha']==current['sha']
+                        and status['display_title']=='Microsoft base '+current['ticket']):
+                    STATE.replace(BASE/current['ticket']/'failed.json')
+                    return setup(gh,key)
         if args.ratings and current.get('applied'):
             retire(gh,current)
             if current['time']//86400 >= int(time.time())//86400:
@@ -277,6 +287,21 @@ def ranks(gh,info,key,directory):
     print('Charts', {k:len(v['positions']) for k,v in json.loads((directory/'ranks.json').read_text())['charts'].items()})
 
 
+def prune_deliveries():
+    """Only discard regenerable transport files for old, successfully applied chart jobs."""
+    for path in BASE.glob('*/completed.json'):
+        folder=path.parent
+        if folder.is_symlink() or not re.fullmatch('[0-9a-f]{24}',folder.name):
+            continue
+        state=json.loads(path.read_text())
+        if (state.get('ticket')!=folder.name or not state.get('retired')
+                or not state.get('applied') or state['applied']>time.time()-7*86400):
+            continue
+        for name in ['pending.gz','pending.enc','base.sqlite3']:
+            (folder/name).unlink(missing_ok=True)
+        path.rename(folder/'archived.json')
+
+
 def main():
     os.umask(0o077)
     loader=ROOT.parent/'catalog-migration/microsoft-history-load.php'
@@ -291,7 +316,14 @@ def main():
     repo=json.loads((ROOT.parent/'catalog-migration/pipeline-settings.json').read_text())['repository']
     gh=ArtifactGitHub(token,repo)
     with (BASE/'base.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            if args.scheduled:
+                return
+            raise
+        if args.ratings:
+            prune_deliveries()
         info=setup(gh,key)
         if info is None:
             return
