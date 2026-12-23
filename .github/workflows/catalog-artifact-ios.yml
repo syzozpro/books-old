@@ -1,0 +1,134 @@
+name: iOS artifact catalog
+run-name: iOS artifact catalog · cycle ${{ inputs.cycle }} · ${{ inputs.dispatch_key }}
+on:
+  workflow_dispatch:
+    inputs:
+      cycle:
+        required: true
+        type: string
+      dispatch_key:
+        required: true
+        type: string
+      mode:
+        type: choice
+        options: [smoke, seed, discovery, full, incremental]
+        default: smoke
+      input_tag:
+        description: Encrypted assignment release for full and incremental runs
+        type: string
+      country:
+        description: Additional chart storefront
+        type: string
+        default: US
+      limit:
+        description: Chart IDs or discovery shards (0 uses mode default)
+        type: string
+        default: '0'
+      enrich:
+        description: Fetch game pages (auto enables smoke and seed)
+        type: choice
+        options: [auto, 'yes', 'no']
+        default: auto
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: catalog-artifact-ios
+  cancel-in-progress: false
+env:
+  PIPELINE_CYCLE: ${{ inputs.cycle }}
+  DISPATCH_KEY: ${{ inputs.dispatch_key }}
+  IOS_MODE: ${{ inputs.mode }}
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    outputs:
+      slots: ${{ steps.plan.outputs.slots }}
+      collect: ${{ steps.plan.outputs.collect }}
+      stopped: ${{ steps.lookup.outputs.stopped }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - name: Download encrypted host assignments
+        if: inputs.mode == 'full' || inputs.mode == 'incremental'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.input_tag }}
+        run: |
+          [[ "$INPUT_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]+$ ]]
+          gh release download "$INPUT_TAG" --pattern assignment.enc
+      - id: plan
+        env:
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+          IOS_COUNTRY: ${{ inputs.country }}
+          IOS_LIMIT: ${{ inputs.limit }}
+        run: python -m catalog_pipeline.ios_flow prepare
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('status.enc') != ''
+        with:
+          name: catalog-plan-${{ inputs.cycle }}-ios
+          path: |
+            plan.enc
+            charts.enc
+            status.enc
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Install pinned partition uploader
+        if: steps.plan.outputs.collect == 'true'
+        working-directory: .github/actions/ios-partitions
+        run: |
+          cp ../play-sitemaps/package*.json .
+          npm ci --ignore-scripts --no-audit --no-fund
+      - id: lookup
+        if: steps.plan.outputs.collect == 'true'
+        env:
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+          IOS_SLOTS: ${{ steps.plan.outputs.slots }}
+        run: python -m catalog_pipeline.ios_flow collect
+      - uses: ./.github/actions/ios-partitions
+        if: steps.plan.outputs.collect == 'true'
+        env:
+          IOS_SLOTS: ${{ steps.plan.outputs.slots }}
+  workers:
+    name: iOS collector ${{ matrix.worker }}
+    needs: prepare
+    if: needs.prepare.outputs.collect == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 60
+      matrix:
+        worker: ${{ fromJSON(needs.prepare.outputs.slots) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-input-${{ inputs.cycle }}-${{ matrix.worker }}
+      - name: Process assigned games
+        env:
+          WORKER_SLOT: ${{ matrix.worker }}
+          IOS_ENRICH: ${{ inputs.enrich }}
+          IOS_STOPPED: ${{ needs.prepare.outputs.stopped }}
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.ios_flow work
+      - uses: actions/upload-artifact@v4
+        with:
+          name: catalog-result-${{ inputs.cycle }}-ios-${{ matrix.worker }}
+          path: result.enc
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

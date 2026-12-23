@@ -1,0 +1,5 @@
+name: Upload encrypted iOS partitions
+description: Give each iOS worker only its encrypted lookup results.
+runs:
+  using: node24
+  main: upload.mjs
