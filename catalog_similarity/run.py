@@ -19,7 +19,7 @@ from catalog_pipeline.artifact_crypto import transform
 
 HERE = Path(__file__).resolve().parent
 SHARDS = 60
-STORES = ('mobile', 'windows', 'itch', 'microsoft')  # Same order as normalize.php's STORE_IDS.
+STORES = ('mobile', 'windows', 'itch', 'microsoft', 'ios')  # Same order as normalize.php's STORE_IDS.
 FILES = {'catalog-migration/'+name for name in (
     'related-rank.php', 'related-title.php', 'related-text.php', 'description-score.php',
     'related-frequency.json')} | {'public_html/chart/'+name for name in ('game-name-check.php', 'similar-games.php')}
