@@ -50,14 +50,18 @@ final class MicrosoftStoreReader {
         }
         $base = 'SELECT g.data FROM games g';
         $filter = $includeBundles ? '1' : '(g.bundle IS NULL OR g.bundle=0)';
+        $pending = $this->db->query("SELECT 1 FROM sqlite_master WHERE name='staged_runs'")->fetchColumn();
         if ($query === '') {
             $sql = "$base WHERE $filter ORDER BY g.title COLLATE NOCASE, g.rowid";
+        } elseif ($pending) {
+            $sql = "$base WHERE $filter AND instr(lower(g.title||' '||coalesce(g.developer,'')||' '||
+                coalesce(json_extract(g.data,'$.description'),'')),lower(:term))>0 ORDER BY g.title COLLATE NOCASE,g.rowid";
         } else {
             $sql = "$base JOIN search ON search.rowid=g.rowid WHERE search MATCH :term AND $filter
                     ORDER BY bm25(search,10,4,1), g.rowid";
         }
         $q = $this->db->prepare($sql.' LIMIT :n OFFSET :start');
-        if ($query !== '') $q->bindValue(':term', '"'.str_replace('"', '""', $query).'"');
+        if ($query !== '') $q->bindValue(':term', $pending?$query:'"'.str_replace('"', '""', $query).'"');
         $q->bindValue(':n', $limit, PDO::PARAM_INT);
         $q->bindValue(':start', $offset, PDO::PARAM_INT);
         $q->execute();

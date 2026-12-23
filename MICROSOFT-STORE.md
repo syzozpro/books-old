@@ -14,8 +14,35 @@ Each discovery pass reads the public Microsoft sitemaps, US Store game collectio
 and the Xbox PC listing. It also selects up to 2,900 pending regular IDs and 100 extended IDs
 from the private snapshot. The smoke test samples one PC page, two collections, up to
 50 regular IDs and two extended IDs. The regular catalog accepts batches of 50 IDs.
-Extended IDs use individual Store listings. The snapshot can include applications, bundles
-and incomplete products. Only confirmed game listings enter search.
+The base job uses the public Microsoft Store product service for extended IDs.
+The snapshot can include applications, bundles and incomplete products. Only confirmed
+game listings enter the game table. Product IDs come from discovery and never from a fixed list.
+
+## Initial import into a paused server
+
+Install the private native Store loader and schema before using the apply option.
+From the private Store directory, use the host scheduler's Python interpreter.
+
+```sh
+python microsoft_sync.py discover
+python microsoft_base_sync.py --apply
+python microsoft_base_sync.py --deferred --apply
+python microsoft_base_sync.py --new --apply
+```
+
+The first base pass assigns the pending inventory across 60 workers with 50 lanes each.
+The deferred pass handles items left unattempted and any newly discovered pending items.
+It skips known HTTP 403 and 410 outcomes. Use the new-items pass after additional discovery
+to collect just the newly pending IDs. Empty assignments do not start a workflow.
+Omit the apply flag to retain the results in the job directory for inspection.
+
+The host validates the run, assignment identities, receipts and stored record counts.
+The apply step reconciles the discovery snapshot under a lock and runs a rollback probe
+before writing the catalog in small transactions. The loader checks the pause flag and
+active cycle on every transaction. Existing games survive missing or conflicting evidence.
+An interrupted apply can be repeated. Completed assignments retain their local receipts
+after the temporary encrypted GitHub input is retired. Nothing here resumes the production
+loop or starts a production index build.
 
 ## Recovery
 

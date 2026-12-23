@@ -39,6 +39,34 @@ class DiscoveryTest(unittest.TestCase):
             for row in rows:
                 print(json.dumps(row),file=stream)
 
+    def test_reconcile_assignments(self):
+        self.snapshot([self.game])
+        with redirect_stdout(io.StringIO()):
+            stage.publish(self.root,None)
+        with closing(sqlite3.connect(self.root.parent/'catalog.sqlite3')) as db:
+            db.execute("INSERT INTO candidates(id,sitemap) VALUES('bbbbbbbbbbbb',1)")
+            db.commit()
+        job = self.root.parent/'base-job'/'test'
+        job.mkdir(parents=True)
+        with closing(sqlite3.connect(job/'base.sqlite3')) as db:
+            db.execute('CREATE TABLE results(id TEXT PRIMARY KEY,state TEXT,data TEXT)')
+            db.execute('CREATE TABLE receipts(count INTEGER)')
+            db.execute('INSERT INTO receipts VALUES(1)')
+            other=json.dumps(self.game['record']).replace(self.pid,'bbbbbbbbbbbb')
+            db.execute('INSERT INTO results VALUES(?,?,?)',('bbbbbbbbbbbb','game',other))
+            db.commit()
+        info=dict(run=10,products=1)
+        report=dict(run=10,expected=1,received=1,conclusion='success',missing=['slot'],failed={},counts={'game':1})
+        path=job/'progress.json'
+        path.write_text(json.dumps(report))
+        with self.assertRaises(ValueError):
+            stage.merge_assignments(job,info)
+        path.write_text(json.dumps(dict(report,missing=[])))
+        for _ in range(2):
+            self.assertEqual(stage.merge_assignments(job,info),{'game':2})
+        with closing(sqlite3.connect(self.root.parent/'catalog.sqlite3')) as db:
+            self.assertEqual(db.execute('SELECT title FROM games').fetchall(),[('Snowbound',)]*2)
+
     def test_collection(self):
         url = sources.APP+'detail/'+self.pid
         items = [{'url':url+'?gl=US','name':'Example'},'https://example.org/detail/'+self.pid]

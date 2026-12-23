@@ -67,6 +67,47 @@ def apply_result(db, row):
     db.execute('UPDATE candidates SET state=? WHERE id=?', (state, pid))
 
 
+def merge_assignments(directory, info):
+    """Reconcile sealed worker results without starting a search rebuild."""
+    source = directory / 'base.sqlite3'
+    root = directory.parent.parent
+    report = json.loads((directory/'progress.json').read_text())
+    if (report['run'] != info['run'] or report['expected'] != info['products']
+            or report.get('conclusion') != 'success' or report['missing'] or report['failed']):
+        raise ValueError('Incomplete assignment receipts')
+    with (root/'stage.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        db = sqlite3.connect((root/'catalog.sqlite3').as_uri()+'?mode=rw', uri=True)
+        try:
+            db.execute('ATTACH DATABASE ? AS incoming', (source.as_uri()+'?mode=ro',))
+            with db:
+                db.execute('BEGIN')
+                counts = dict(db.execute('SELECT state,count(*) FROM incoming.results GROUP BY state'))
+                if (counts != report['counts'] or sum(counts.values()) != info['products']
+                        or db.execute('SELECT count(*),sum(count) FROM incoming.receipts').fetchone()
+                        != (report['received'], info['products'])):
+                    raise ValueError('Inconsistent assignment totals')
+                if db.execute('SELECT id FROM incoming.results EXCEPT SELECT id FROM candidates LIMIT 1').fetchone():
+                    raise ValueError('Missing discovery inventory')
+                db.execute('CREATE TABLE IF NOT EXISTS staged_runs(run INTEGER PRIMARY KEY)')
+                if not db.execute('SELECT 1 FROM staged_runs WHERE run=?',(info['run'],)).fetchone():
+                    db.execute("""UPDATE candidates SET state=r.state FROM incoming.results r
+                        WHERE candidates.id=r.id AND r.state!='game'
+                        AND candidates.state NOT IN ('game','non_game','http_403','http_410')""")
+                    for pid,data in db.execute("""SELECT id,data FROM incoming.results
+                            WHERE state='game' AND id NOT IN (SELECT id FROM games)"""):
+                        apply_result(db,dict(id=pid,state='game',record=json.loads(data)))
+                    db.execute('INSERT INTO staged_runs VALUES(?)',(info['run'],))
+                states = dict(db.execute('SELECT state,count(*) FROM candidates GROUP BY state'))
+                if db.execute('SELECT count(*) FROM games').fetchone()[0]!=states.get('game',0):
+                    raise ValueError('Inconsistent game count')
+                if db.execute('PRAGMA main.quick_check').fetchone()!=('ok',):
+                    raise ValueError('Private snapshot failed integrity check')
+            return states
+        finally:
+            db.close()
+
+
 def build(db, root, sample, previous=False):
     db.executescript("""
       CREATE TABLE candidates(id TEXT PRIMARY KEY, sitemap INTEGER, collection INTEGER,
