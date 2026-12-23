@@ -75,19 +75,20 @@ class Flow(unittest.TestCase):
             self.read('plan')
 
     def test_sixty_slots(self):
-        self.assignment((n, 'us') for n in range(1, 3001))
+        self.assignment((n, 'us') for n in range(1, 12001))
         self.assertEqual(list(range(60)), self.outputs()['slots'])
+        self.assertEqual(4, self.outputs()['parallel'])
         rows = self.read('plan')
-        self.assertEqual(3000, len(set(row['id'] for row in rows)))
+        self.assertEqual(12000, len(set(row['id'] for row in rows)))
         for slot in range(60):
-            self.assertEqual(50, sum(row['slot'] == slot for row in rows))
+            self.assertEqual(200, sum(row['slot'] == slot for row in rows))
 
     def test_uneven_seed_sized_batch(self):
         self.assignment((n, 'us') for n in range(1, 2922))
-        self.assertEqual(list(range(60)), self.outputs()['slots'])
+        self.assertEqual(list(range(15)), self.outputs()['slots'])
         rows=self.read('plan')
         self.assertEqual(2921, len({r['id'] for r in rows}))
-        self.assertEqual({48,49},{sum(r['slot']==s for r in rows) for s in range(60)})
+        self.assertEqual({121,200},{sum(r['slot']==s for r in rows) for s in range(15)})
 
     def test_duplicates_rejected(self):
         with self.assertRaises(ValueError):
@@ -107,8 +108,12 @@ class Flow(unittest.TestCase):
     @patch.object(flow.time, 'sleep')
     @patch.object(ios_metadata, 'lookup')
     def test_partial_lookups(self, lookup, sleep):
-        os.environ['IOS_MODE'] = 'incremental'
-        self.assignment([(n, 'GB') for n in range(1, 102)] + [(102, 'US'), (103, 'ZA')])
+        os.environ['IOS_MODE'] = 'seed'
+        with patch.object(ios_discovery, 'collect_charts', return_value=dict(
+                market='GB', charts={}, failures={}, stopped=False,
+                seeds={**{str(n):'GB' for n in range(1,102)},'102':'US','103':'ZA'})):
+            flow.prepare()
+        os.environ['IOS_SLOTS'] = json.dumps(self.outputs()['slots'])
         lookup.side_effect = [{'1': game('1', 'gb'), '2': dict(state='non_game')},
                               TimeoutError(), ios_metadata.Throttled(429, 900)]
         flow.collect()
@@ -124,9 +129,30 @@ class Flow(unittest.TestCase):
         for app in ('102', '103'):
             self.assertEqual(('unknown', 900), (rows[app]['state'], rows[app]['retry_after']))
 
+    @patch.object(flow, 'peer_stopped', return_value=False)
+    @patch.object(flow.time, 'sleep')
+    @patch.object(ios_metadata, 'lookup')
+    def test_distributed_stop(self, lookup, sleep, stopped):
+        os.environ['IOS_MODE'] = 'incremental'
+        self.assignment([(n, 'GB') for n in range(1, 12002)] + [(12002, 'US')])
+        flow.collect()
+        lookup.assert_not_called()
+        lookup.side_effect = [TimeoutError(), ios_metadata.Throttled(429, 900)]
+        rows = self.worker(0)
+        self.assertEqual([200,1], [len(c.args[0]) for c in lookup.call_args_list])
+        self.assertGreater(sleep.call_args_list[1].args[0], 12)
+        self.assertEqual('TimeoutError',rows[0]['error'])
+        self.assertEqual(900,rows[-1]['retry_after'])
+        self.assertTrue(Path('lookup-stop.txt').exists())
+        stopped.return_value=True
+        self.assertTrue(all(row['throttled'] for row in self.worker(1)))
+        self.assertEqual(lookup.call_count,2)
+
+    @patch.object(flow, 'peer_stopped', return_value=False)
+    @patch.object(flow.time, 'sleep')
     @patch.object(ios_metadata, 'enrich', create=True)
     @patch.object(ios_metadata, 'lookup')
-    def test_enrichment_stop_keeps_games(self, lookup, enrich):
+    def test_enrichment_stop_keeps_games(self, lookup, enrich, sleep, stopped):
         os.environ['IOS_ENRICH'] = 'yes'
         self.assignment([(1, 'US'), (2, 'US')])
         lookup.return_value = {i: game(i) for i in ('1', '2')}

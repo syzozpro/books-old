@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
-MAX_BATCH = 100
+MAX_BATCH = 200
 _STOP = (401, 403, 429, 503)
 _ID = re.compile(r'[1-9][0-9]{0,18}')
 _ENGLISH = ('us', 'gb', 'ca', 'au', 'ie', 'nz', 'sg', 'in', 'za')
@@ -82,7 +82,7 @@ def _batch(ids):
     group = [str(i) for i in ids]
     if (not 1 <= len(group) <= MAX_BATCH or len(set(group)) != len(group)
             or any(not _ID.fullmatch(i) for i in group)):
-        raise ValueError('Expected 1–100 distinct positive Apple IDs')
+        raise ValueError(f'Expected 1–{MAX_BATCH} distinct positive Apple IDs')
     return group
 
 
@@ -206,7 +206,7 @@ def parse_lookup(ids, payload, country='us', observed_at=None):
 
 def lookup(ids, country='us', timeout=30):
     group = _batch(ids)
-    url = f'https://itunes.apple.com/lookup?country={_country(country)}&id={",".join(group)}'
+    url = f'https://itunes.apple.com/lookup?country={_country(country)}&limit={MAX_BATCH}&id={",".join(group)}'
     raw = _read(url, timeout, 32 * 1024 * 1024)
     payload = json.loads(raw) if raw is not None else {'resultCount': 0, 'results': []}
     return parse_lookup(group, payload, country)

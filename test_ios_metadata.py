@@ -120,7 +120,7 @@ class MetadataTest(unittest.TestCase):
 
     @patch.object(apple, 'urlopen')
     def test_batch_limits_before_network_and_one_gzip_request(self, opened):
-        for ids in ([], '123', ['0'], ['09'], ['3&country=ie'], ['1', 1], range(1, 102)):
+        for ids in ([], '123', ['0'], ['09'], ['3&country=ie'], ['1', 1], range(1, 202)):
             with self.assertRaises(ValueError):
                 apple.lookup(ids)
         with self.assertRaises(ValueError):
@@ -129,10 +129,11 @@ class MetadataTest(unittest.TestCase):
         reply = io.BytesIO(gzip.compress(json.dumps(dict(resultCount=1, results=[GAME])).encode()))
         reply.status, reply.url, reply.headers = 200, 'https://itunes.apple.com/lookup', {'Content-Encoding': 'gzip'}
         opened.return_value = reply
-        rows = apple.lookup(range(1, 101), 'GB')
+        rows = apple.lookup(range(1, 201), 'GB')
         opened.assert_called_once()
         query = parse_qs(urlsplit(opened.call_args.args[0].full_url).query)
         self.assertEqual(query['country'], ['gb'])
+        self.assertEqual(query['limit'], ['200'])
         self.assertEqual(query['id'][0].split(','), list(rows))
         self.assertEqual(rows['17']['record']['country'], 'gb')
         self.assertEqual(rows['18']['state'], 'unknown')

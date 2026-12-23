@@ -45,6 +45,7 @@ jobs:
     timeout-minutes: 360
     outputs:
       slots: ${{ steps.plan.outputs.slots }}
+      parallel: ${{ steps.plan.outputs.parallel }}
       collect: ${{ steps.plan.outputs.collect }}
       stopped: ${{ steps.lookup.outputs.stopped }}
     steps:
@@ -87,6 +88,7 @@ jobs:
           cp ../play-sitemaps/package*.json .
           npm ci --ignore-scripts --no-audit --no-fund
       - id: lookup
+        name: Partition assignments or load chart seeds
         if: steps.plan.outputs.collect == 'true'
         env:
           STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
@@ -104,7 +106,7 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 60
+      max-parallel: ${{ fromJSON(needs.prepare.outputs.parallel) }}
       matrix:
         worker: ${{ fromJSON(needs.prepare.outputs.slots) }}
     steps:
@@ -123,8 +125,18 @@ jobs:
           WORKER_SLOT: ${{ matrix.worker }}
           IOS_ENRICH: ${{ inputs.enrich }}
           IOS_STOPPED: ${{ needs.prepare.outputs.stopped }}
+          IOS_ACTION_TOKEN: ${{ github.token }}
           STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
         run: python -m catalog_pipeline.ios_flow work
+      - name: Notify remaining collectors of throttling
+        if: always() && hashFiles('lookup-stop.txt') != ''
+        uses: actions/upload-artifact@v4
+        # Concurrent stop signals can race for the same immutable marker.
+        continue-on-error: true
+        with:
+          name: ios-lookup-stop
+          path: lookup-stop.txt
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         with:
           name: catalog-result-${{ inputs.cycle }}-ios-${{ matrix.worker }}

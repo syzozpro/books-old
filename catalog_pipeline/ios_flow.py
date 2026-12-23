@@ -1,4 +1,4 @@
-"""Encrypted App Store discovery, centrally paced lookup and worker enrichment."""
+"""Encrypted App Store discovery, partitioned listing lookup and enrichment."""
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
@@ -12,15 +12,18 @@ import sys
 import tempfile
 from threading import Event, Lock
 import time
+from urllib.request import Request, urlopen
 import zlib
 
 from .artifact_crypto import transform
+from .ios_metadata import MAX_BATCH
 
 SLOTS = 60
 LANES = 50
 BATCH = 100
 MAX_IDS = 50_000
 LOOKUP_INTERVAL = 3.2
+LOOKUP_JOBS = 4
 PAGE_INTERVAL = 10
 CHART_MODES = ('smoke', 'seed')
 REQUEST_ERRORS = (OSError, HTTPException, EOFError, zlib.error, ValueError)
@@ -73,6 +76,17 @@ def assignments():
     return pending
 
 
+def listing_batches(seeds):
+    # Split only inside a storefront. Distributing IDs individually would
+    # turn small storefronts into dozens of almost empty requests.
+    stores = defaultdict(list)
+    for app, country in seeds.items():
+        stores[country].append(app)
+    chunks = [(country, ids[i:i+MAX_BATCH]) for country, ids in stores.items()
+              for i in range(0, len(ids), MAX_BATCH)]
+    return sorted(chunks, key=lambda pair: -len(pair[1]))
+
+
 def prepare():
     from . import ios_discovery
     mode = os.environ['IOS_MODE']
@@ -106,17 +120,27 @@ def prepare():
     if mode != 'discovery' and count > MAX_IDS:
         raise ValueError('Split large assignments into smaller runs')
     slots = 0 if mode == 'discovery' else (SLOTS if count >= SLOTS else (count + LANES - 1) // LANES)
+    distributed = mode in ('full', 'incremental')
+    if distributed:
+        chunks = listing_batches(seeds)
+        slots = min(SLOTS, len(chunks))
+        plan = ((app, country, n % slots) for n, (country, ids) in enumerate(chunks) for app in ids)
+        print(f'Assigned {len(chunks)} storefront batches to {slots} collectors')
+    else:
+        plan = ((app, country, n % slots if slots else -1) for n, (app, country) in enumerate(seeds.items()))
     with envelope('plan.enc', 'plan') as dest:
-        for n, (app, country) in enumerate(seeds.items()):
+        for app, country, slot in plan:
             validate(app, country)
-            emit(dest, dict(id=app, country=country, slot=n % slots if slots else -1))
+            emit(dest, dict(id=app, country=country, slot=slot))
     failures = info.get('failures', {})
     stopped = info.get('stopped', False)
     with envelope('status.enc', 'status') as dest:
         emit(dest, dict(complete=bool(count and not stopped and not failures and
                                      info.get('complete', True)), stopped=stopped,
-                        failures=failures, count=count, slots=slots))
+                        failures=failures, count=count, slots=slots,
+                        layout='storefront-batches-v1' if distributed else 'round-robin'))
     output('slots', list(range(slots)))
+    output('parallel', LOOKUP_JOBS if distributed else SLOTS)
     output('collect', bool(slots and not stopped))
     print(f'Prepared {count} iOS IDs for {slots} slots, {len(failures)} source errors')
     if not count or stopped:
@@ -140,8 +164,17 @@ def collect():
     if not slots or slots != list(range(len(slots))) or len(slots) > SLOTS:
         raise ValueError('Invalid iOS worker slots')
     Path('partitions').mkdir(exist_ok=True)
-    # One clock controls the whole workflow. Never multiply Apple's lookup
-    # budget by the number of runners or retry a throttled request here.
+    if os.environ['IOS_MODE'] in ('full', 'incremental'):
+        with ExitStack() as stack:
+            files = [stack.enter_context(envelope(f'partitions/{s}.enc', f'input:{s}')) for s in slots]
+            with envelope('plan.enc', 'plan', read=True) as src:
+                for line in src:
+                    row = json.loads(line)
+                    emit(files[row.pop('slot')], row)
+        output('stopped', False)
+        return
+    # Chart seeds keep the centralized lookup so their metadata is available
+    # to the host before optional page enrichment.
     deadline = time.monotonic() + 18_000
     next_call = 0
     stopped = {}
@@ -172,6 +205,53 @@ def collect():
         print('::warning::Lookup stopped early. Remaining IDs are retryable.')
 
 
+def peer_stopped():
+    # Scope the stop signal to this workflow run, including rerun attempts.
+    repo = os.environ['GITHUB_REPOSITORY']
+    run = int(os.environ['GITHUB_RUN_ID'])
+    url = f'https://api.github.com/repos/{repo}/actions/runs/{run}/artifacts?name=ios-lookup-stop'
+    request = Request(url, headers={'Authorization': 'Bearer ' + os.environ['IOS_ACTION_TOKEN']})
+    with urlopen(request, timeout=10) as response:
+        return json.load(response)['total_count'] > 0
+
+
+def lookup_partition(rows):
+    from . import ios_metadata
+    seeds = {row['id']: row['country'] for row in rows}
+    if not rows or len(rows) != len(seeds):
+        raise ValueError('Invalid listing partition')
+    chunks = listing_batches(seeds)
+    # Reserve a quarter of the overall lookup budget for each concurrent job.
+    # Hold the final interval too, so a replacement job cannot start early.
+    interval = LOOKUP_INTERVAL * LOOKUP_JOBS
+    next_call = 0
+    found = {}
+    stopped = {}
+    for n, (country, ids) in enumerate(chunks, 1):
+        error = {}
+        if not stopped:
+            time.sleep(max(0, next_call - time.monotonic()))
+            if peer_stopped():
+                stopped = dict(error='workflow_stop', throttled=True)
+        if not stopped:
+            next_call = time.monotonic() + interval
+            try:
+                found.update(ios_metadata.lookup(ids, country.lower()))
+            except ios_metadata.Throttled as exc:
+                stopped = dict(error=f'http_{exc.status}', throttled=True, retry_after=exc.retry_after)
+                Path('lookup-stop.txt').write_text(str(exc.status))
+                print('::warning::Apple requested a stop. Unchecked IDs remain retryable.', flush=True)
+            except REQUEST_ERRORS as exc:
+                error = dict(error=type(exc).__name__)
+        for app in ids:
+            found.setdefault(app, dict(state='unknown', **error, **stopped))
+        print(f'Batch {n}/{len(chunks)} · {country} · {len(ids)} IDs · '
+              f'{(stopped or error).get("error", "processed")}', flush=True)
+    if not stopped:
+        time.sleep(max(0, next_call - time.monotonic()))
+    return [{**row, **found[row['id']]} for row in rows], bool(stopped)
+
+
 def work():
     from . import ios_metadata
     slot = int(os.environ['WORKER_SLOT'])
@@ -182,6 +262,10 @@ def work():
     choice = os.getenv('IOS_ENRICH', 'auto')
     enabled = (choice == 'yes' or choice == 'auto' and os.environ['IOS_MODE'] in CHART_MODES)
     stopped = Event()
+    if os.environ['IOS_MODE'] in ('full', 'incremental'):
+        rows, halted = lookup_partition(rows)
+        if halted:
+            stopped.set()
     if os.getenv('IOS_STOPPED') == 'true':
         stopped.set()
     lock = Lock()
