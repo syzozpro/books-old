@@ -39,13 +39,14 @@ env:
   PIPELINE_CYCLE: ${{ inputs.cycle }}
   DISPATCH_KEY: ${{ inputs.dispatch_key }}
   IOS_MODE: ${{ inputs.mode }}
+  PLAY_REQUEST_PARALLELISM: '50'
 jobs:
   prepare:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     outputs:
       slots: ${{ steps.plan.outputs.slots }}
-      parallel: ${{ steps.plan.outputs.parallel }}
+      schedule: ${{ steps.schedule.outputs.schedule }}
       collect: ${{ steps.plan.outputs.collect }}
       stopped: ${{ steps.lookup.outputs.stopped }}
     steps:
@@ -98,6 +99,12 @@ jobs:
         if: steps.plan.outputs.collect == 'true'
         env:
           IOS_SLOTS: ${{ steps.plan.outputs.slots }}
+      - id: schedule
+        name: Schedule storefront batches
+        if: steps.plan.outputs.collect == 'true'
+        env:
+          IOS_BATCHES: ${{ steps.plan.outputs.batches }}
+        run: python -m catalog_pipeline.ios_flow schedule
   workers:
     name: iOS collector ${{ matrix.worker }}
     needs: prepare
@@ -106,7 +113,7 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(needs.prepare.outputs.parallel) }}
+      max-parallel: 60
       matrix:
         worker: ${{ fromJSON(needs.prepare.outputs.slots) }}
     steps:
@@ -125,6 +132,7 @@ jobs:
           WORKER_SLOT: ${{ matrix.worker }}
           IOS_ENRICH: ${{ inputs.enrich }}
           IOS_STOPPED: ${{ needs.prepare.outputs.stopped }}
+          IOS_SCHEDULE: ${{ needs.prepare.outputs.schedule }}
           IOS_ACTION_TOKEN: ${{ github.token }}
           STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
         run: python -m catalog_pipeline.ios_flow work

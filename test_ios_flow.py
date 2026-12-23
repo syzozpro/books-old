@@ -42,6 +42,9 @@ class Flow(unittest.TestCase):
                 flow.emit(dest, dict(id=str(app), country=country))
         flow.prepare()
         os.environ['IOS_SLOTS'] = json.dumps(self.outputs()['slots'])
+        os.environ['IOS_BATCHES'] = str(self.outputs()['batches'])
+        flow.schedule()
+        os.environ['IOS_SCHEDULE'] = json.dumps(self.outputs()['schedule'])
 
     def worker(self, slot=0):
         os.environ['WORKER_SLOT'] = str(slot)
@@ -77,7 +80,7 @@ class Flow(unittest.TestCase):
     def test_sixty_slots(self):
         self.assignment((n, 'us') for n in range(1, 12001))
         self.assertEqual(list(range(60)), self.outputs()['slots'])
-        self.assertEqual(4, self.outputs()['parallel'])
+        self.assertEqual(60, self.outputs()['batches'])
         rows = self.read('plan')
         self.assertEqual(12000, len(set(row['id'] for row in rows)))
         for slot in range(60):
@@ -94,6 +97,18 @@ class Flow(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.assignment([(123, 'us'), (123, 'cn')])
         self.assertFalse(Path('plan.enc').exists())
+
+    def test_shared_lookup_schedule(self):
+        for batches in [1, 20, 51, 60, 287, 305, 480]:
+            slots = min(60,batches)
+            calls=[]
+            for slot in range(slots):
+                count=len(range(slot,batches,slots))
+                t=flow.lookup_window(1000,batches,slot,count,999)
+                calls.extend([t]*count)
+                self.assertGreater(flow.lookup_window(1000,batches,slot,count,t+10),t+10)
+            self.assertEqual(len(calls),batches)
+            self.assertTrue(all(b-a-6>=60 for a,b in zip(calls,calls[20:])))
 
     @patch.object(ios_discovery, 'collect_sitemaps')
     def test_discovery(self, discover):
@@ -137,10 +152,17 @@ class Flow(unittest.TestCase):
         self.assignment([(n, 'GB') for n in range(1, 12002)] + [(12002, 'US')])
         flow.collect()
         lookup.assert_not_called()
-        lookup.side_effect = [TimeoutError(), ios_metadata.Throttled(429, 900)]
+        from threading import Barrier
+        barrier=Barrier(2)
+        def reply(ids, country):
+            barrier.wait(timeout=3)
+            if len(ids)==200:
+                raise TimeoutError()
+            raise ios_metadata.Throttled(429, 900)
+        lookup.side_effect = reply
         rows = self.worker(0)
-        self.assertEqual([200,1], [len(c.args[0]) for c in lookup.call_args_list])
-        self.assertGreater(sleep.call_args_list[1].args[0], 12)
+        self.assertEqual([1,200], sorted(len(c.args[0]) for c in lookup.call_args_list))
+        sleep.assert_called_once()
         self.assertEqual('TimeoutError',rows[0]['error'])
         self.assertEqual(900,rows[-1]['retry_after'])
         self.assertTrue(Path('lookup-stop.txt').exists())

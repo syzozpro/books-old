@@ -19,11 +19,12 @@ from .artifact_crypto import transform
 from .ios_metadata import MAX_BATCH
 
 SLOTS = 60
-LANES = 50
+LANES = int(os.environ.get('PLAY_REQUEST_PARALLELISM', '50'))
+if not 1 <= LANES <= 100:
+    raise ValueError('Invalid worker parallelism')
 BATCH = 100
 MAX_IDS = 50_000
 LOOKUP_INTERVAL = 3.2
-LOOKUP_JOBS = 4
 PAGE_INTERVAL = 10
 CHART_MODES = ('smoke', 'seed')
 REQUEST_ERRORS = (OSError, HTTPException, EOFError, zlib.error, ValueError)
@@ -140,7 +141,7 @@ def prepare():
                         failures=failures, count=count, slots=slots,
                         layout='storefront-batches-v1' if distributed else 'round-robin'))
     output('slots', list(range(slots)))
-    output('parallel', LOOKUP_JOBS if distributed else SLOTS)
+    output('batches', len(chunks) if distributed else 0)
     output('collect', bool(slots and not stopped))
     print(f'Prepared {count} iOS IDs for {slots} slots, {len(failures)} source errors')
     if not count or stopped:
@@ -205,6 +206,37 @@ def collect():
         print('::warning::Lookup stopped early. Remaining IDs are retryable.')
 
 
+def schedule():
+    # The matrix can start immediately. Give parallel collectors a shared
+    # request budget independent of runner count or startup order.
+    total = int(os.environ['IOS_BATCHES'])
+    output('schedule', [int(time.time()) + 45, total])
+
+
+def lookup_window(epoch, total, slot, count, now):
+    # Pack whole collectors into windows of at most 20 calls, including
+    # shorter partitions at the end. Late jobs keep their own reservation.
+    slots = min(total, SLOTS)
+    if not 0 <= slot < slots:
+        raise ValueError('Missing lookup slot')
+    width = (total + slots - 1) // slots
+    if count != (total - 1 - slot) // slots + 1 or width > 20:
+        raise ValueError('Invalid lookup batch count')
+    wave = used = 0
+    for worker in range(slots):
+        size = (total - 1 - worker) // slots + 1
+        if used + size > 20:
+            wave += 1
+            used = 0
+        if worker == slot:
+            target = epoch + wave * 68
+        used += size
+    period = (wave + 1) * 68
+    if now > target + 6:
+        target += (int((now - target - 6) // period) + 1) * period
+    return target
+
+
 def peer_stopped():
     # Scope the stop signal to this workflow run, including rerun attempts.
     repo = os.environ['GITHUB_REPOSITORY']
@@ -221,35 +253,44 @@ def lookup_partition(rows):
     if not rows or len(rows) != len(seeds):
         raise ValueError('Invalid listing partition')
     chunks = listing_batches(seeds)
-    # Reserve a quarter of the overall lookup budget for each concurrent job.
-    # Hold the final interval too, so a replacement job cannot start early.
-    interval = LOOKUP_INTERVAL * LOOKUP_JOBS
-    next_call = 0
+    epoch, total = json.loads(os.environ['IOS_SCHEDULE'])
+    slot = int(os.environ['WORKER_SLOT'])
+    target = lookup_window(epoch, total, slot, len(chunks), time.time())
+    wait = max(0, target - time.time())
+    print(f'Collector {slot}: {len(rows)} IDs, {len(chunks)} batches, lookup in {wait:.1f}s', flush=True)
     found = {}
-    stopped = {}
-    for n, (country, ids) in enumerate(chunks, 1):
-        error = {}
-        if not stopped:
-            time.sleep(max(0, next_call - time.monotonic()))
-            if peer_stopped():
-                stopped = dict(error='workflow_stop', throttled=True)
-        if not stopped:
-            next_call = time.monotonic() + interval
-            try:
-                found.update(ios_metadata.lookup(ids, country.lower()))
-            except ios_metadata.Throttled as exc:
-                stopped = dict(error=f'http_{exc.status}', throttled=True, retry_after=exc.retry_after)
-                Path('lookup-stop.txt').write_text(str(exc.status))
-                print('::warning::Apple requested a stop. Unchecked IDs remain retryable.', flush=True)
-            except REQUEST_ERRORS as exc:
-                error = dict(error=type(exc).__name__)
+    stopped = Event()
+    if wait > 60 and peer_stopped():
+        stopped.set()
+    else:
+        time.sleep(wait)
+    if not stopped.is_set() and peer_stopped():
+        stopped.set()
+
+    def fetch(batch):
+        country, ids = batch
+        if stopped.is_set():
+            return {}, dict(error='workflow_stop', throttled=True)
+        if time.time() > target + 6:
+            raise TimeoutError('Missed lookup window')
+        try:
+            return ios_metadata.lookup(ids, country.lower()), {}
+        except ios_metadata.Throttled as exc:
+            stopped.set()
+            Path('lookup-stop.txt').write_text(str(exc.status))
+            print('::warning::Apple requested a stop. Unchecked IDs remain retryable.', flush=True)
+            return {}, dict(error=f'http_{exc.status}', throttled=True, retry_after=exc.retry_after)
+        except REQUEST_ERRORS as exc:
+            return {}, dict(error=type(exc).__name__)
+
+    with ThreadPoolExecutor(max_workers=min(LANES, len(chunks))) as pool:
+        results = list(pool.map(fetch, chunks))
+    for n, ((country, ids), (matches, error)) in enumerate(zip(chunks, results, strict=True), 1):
         for app in ids:
-            found.setdefault(app, dict(state='unknown', **error, **stopped))
+            found[app] = matches.get(app, dict(state='unknown', **error))
         print(f'Batch {n}/{len(chunks)} · {country} · {len(ids)} IDs · '
-              f'{(stopped or error).get("error", "processed")}', flush=True)
-    if not stopped:
-        time.sleep(max(0, next_call - time.monotonic()))
-    return [{**row, **found[row['id']]} for row in rows], bool(stopped)
+              f'{error.get("error", "processed")}', flush=True)
+    return [{**row, **found[row['id']]} for row in rows], stopped.is_set()
 
 
 def work():
@@ -299,4 +340,4 @@ def work():
 
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'collect': collect, 'work': work}[sys.argv[1]]()
+    {'prepare': prepare, 'collect': collect, 'schedule': schedule, 'work': work}[sys.argv[1]]()
