@@ -63,6 +63,12 @@ def collect(ids, kind, slot):
                 result = fetch(batch) if kind=='catalog' else [extended_product(batch[0])]
                 if [x['id'] for x in result]!=batch:
                     raise ValueError('Wrong product identities')
+                if os.getenv('MS_METRICS')=='true':
+                    for row in result:
+                        if row['state']=='game':
+                            row['record']={k:v for k,v in row['record'].items() if k in
+                                ('productId','url','title','ratingCount','averageRating','ratings7','ratings30')}
+                            row['record']['observedAt']=int(time.time())
             except Exception as exc:
                 code = exc.code if isinstance(exc,HTTPError) else None
                 with lock:

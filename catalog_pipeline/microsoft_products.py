@@ -53,6 +53,11 @@ def convert(product):
                   iconUrl=icon, screenshots=list(dict.fromkeys(art.get('Screenshot',[]))),
                   trailers=list(dict.fromkeys(trailers)), isBundle=sku.get('Properties',{}).get('IsBundle'),
                   language=local.get('Language'))
+    for span, key in [('7Days','ratings7'),('30Days','ratings30')]:
+        window = next((s for s in market.get('UsageData') or [] if s.get('AggregateTimeSpan')==span),{})
+        count = window.get('RatingCount')
+        if type(count) is int and count>=0:
+            record[key]=count
     row.update(state='game',record={k:v for k,v in record.items() if v is not None and v!=''})
     return row
 

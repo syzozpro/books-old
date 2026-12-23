@@ -26,16 +26,24 @@ parser = argparse.ArgumentParser(description=__doc__)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument('--deferred', action='store_true',help='Only unattempted IDs left by the base job')
 mode.add_argument('--new', action='store_true',help='Collect pending IDs and recheck unknown outcomes once per pass')
+mode.add_argument('--ratings', action='store_true',help='Refresh the daily Microsoft ratings and public charts')
+parser.add_argument('--scheduled',action='store_true',help='Respect the production pause and daily refresh gate')
 parser.add_argument('--apply',action='store_true',help='Load verified data while the server loop is paused')
 args = parser.parse_args()
 REPAIR = args.deferred
-BASE = ROOT/('deferred-job' if REPAIR else 'new-job' if args.new else 'base-job')
+BASE = ROOT/('ratings-job' if args.ratings else 'deferred-job' if REPAIR else 'new-job' if args.new else 'base-job')
 STATE = BASE/'current.json'
 
 
 def setup(gh,key):
     if STATE.exists():
         current = json.loads(STATE.read_text())
+        if args.ratings and current.get('applied'):
+            retire(gh,current)
+            if current['time']//86400 >= int(time.time())//86400:
+                return current
+            STATE.replace(BASE/current['ticket']/'completed.json')
+            return setup(gh,key)
         if not args.new or not current.get('applied'):
             return current
         STATE.replace(BASE/current['ticket']/'completed.json')
@@ -44,7 +52,9 @@ def setup(gh,key):
     directory = BASE/ticket
     db = sqlite3.connect((ROOT/'catalog.sqlite3').as_uri()+'?mode=ro',uri=True)
     try:
-        if args.new:
+        if args.ratings:
+            ids = [row[0] for row in db.execute("SELECT id FROM games ORDER BY id")]
+        elif args.new:
             for name in ('base-job','deferred-job'):
                 previous=ROOT/name/'current.json'
                 if previous.exists() and not json.loads(previous.read_text()).get('applied'):
@@ -198,7 +208,10 @@ def dispatch(gh,info):
         info['sent']=True
         atomic_json(STATE,info)
         try:
-            gh.call('POST',FLOW+'/dispatches',dict(ref=tag,inputs=dict(ticket=info['ticket'])))
+            inputs=dict(ticket=info['ticket'])
+            if args.ratings:
+                inputs['metrics']='true'
+            gh.call('POST',FLOW+'/dispatches',dict(ref=tag,inputs=inputs))
         except GitHubRejected:
             info['sent']=False
             atomic_json(STATE,info)
@@ -250,8 +263,28 @@ def retire(gh,info):
     atomic_json(STATE,info)
 
 
+def ranks(gh,info,key,directory):
+    run=info['run']
+    artifact, = [a for a in gh.artifacts(run) if a['name']=='ms-ranks' and not a['expired']]
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        path=Path(tmp)
+        gh.download('/actions/artifacts/{}/zip'.format(int(artifact['id'])),path/'data.zip')
+        with zipfile.ZipFile(path/'data.zip') as z:
+            if z.namelist()!=['ms-ranks.enc'] or z.infolist()[0].file_size>2**20:
+                raise ValueError('Unexpected ranking artifact')
+            (path/'sealed').write_bytes(z.read('ms-ranks.enc'))
+        transform(path/'sealed',directory/'ranks.json',key,'ms-ranks/'+info['ticket']+'/'+str(run),decrypt=True)
+    print('Charts', {k:len(v['positions']) for k,v in json.loads((directory/'ranks.json').read_text())['charts'].items()})
+
+
 def main():
     os.umask(0o077)
+    loader=ROOT.parent/'catalog-migration/microsoft-history-load.php'
+    if args.scheduled:
+        if not args.ratings or not args.apply:
+            raise ValueError('Scheduled mode requires --ratings --apply')
+        if subprocess.check_output(['php',loader,'status'],text=True).strip()!='ready':
+            return
     BASE.mkdir(exist_ok=True)
     key=json.loads((ROOT.parent/'steam-catalog/private.json').read_text())['upload_token']
     token=json.loads((ROOT.parent/'apkpure-catalog/play-history-control-private.json').read_text())['dispatch_token']
@@ -274,6 +307,15 @@ def main():
         if progress.get('conclusion')!='success' or progress.get('missing'):
             print('Attached',info['run'])
             receive(gh,info,key)
+        if args.ratings:
+            if not (directory/'ranks.json').exists():
+                retry_read(lambda:ranks(gh,info,key,directory))
+            if args.apply:
+                subprocess.run(['php',loader,'scheduled' if args.scheduled else 'apply'],check=True)
+                info['applied']=int(time.time())
+                atomic_json(STATE,info)
+                retire(gh,info)
+            return
         if args.apply:
             loader=ROOT.parent/'catalog-migration/microsoft-load.php'
             if not loader.is_file():
