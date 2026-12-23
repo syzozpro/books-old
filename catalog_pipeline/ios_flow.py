@@ -206,37 +206,6 @@ def collect():
         print('::warning::Lookup stopped early. Remaining IDs are retryable.')
 
 
-def schedule():
-    # The matrix can start immediately. Give parallel collectors a shared
-    # request budget independent of runner count or startup order.
-    total = int(os.environ['IOS_BATCHES'])
-    output('schedule', [int(time.time()) + 45, total])
-
-
-def lookup_window(epoch, total, slot, count, now):
-    # Pack whole collectors into windows of at most 20 calls, including
-    # shorter partitions at the end. Late jobs keep their own reservation.
-    slots = min(total, SLOTS)
-    if not 0 <= slot < slots:
-        raise ValueError('Missing lookup slot')
-    width = (total + slots - 1) // slots
-    if count != (total - 1 - slot) // slots + 1 or width > 20:
-        raise ValueError('Invalid lookup batch count')
-    wave = used = 0
-    for worker in range(slots):
-        size = (total - 1 - worker) // slots + 1
-        if used + size > 20:
-            wave += 1
-            used = 0
-        if worker == slot:
-            target = epoch + wave * 68
-        used += size
-    period = (wave + 1) * 68
-    if now > target + 6:
-        target += (int((now - target - 6) // period) + 1) * period
-    return target
-
-
 def peer_stopped():
     # Scope the stop signal to this workflow run, including rerun attempts.
     repo = os.environ['GITHUB_REPOSITORY']
@@ -253,26 +222,17 @@ def lookup_partition(rows):
     if not rows or len(rows) != len(seeds):
         raise ValueError('Invalid listing partition')
     chunks = listing_batches(seeds)
-    epoch, total = json.loads(os.environ['IOS_SCHEDULE'])
     slot = int(os.environ['WORKER_SLOT'])
-    target = lookup_window(epoch, total, slot, len(chunks), time.time())
-    wait = max(0, target - time.time())
-    print(f'Collector {slot}: {len(rows)} IDs, {len(chunks)} batches, lookup in {wait:.1f}s', flush=True)
+    print(f'Collector {slot}: {len(rows)} IDs, {len(chunks)} batches', flush=True)
     found = {}
     stopped = Event()
-    if wait > 60 and peer_stopped():
-        stopped.set()
-    else:
-        time.sleep(wait)
-    if not stopped.is_set() and peer_stopped():
+    if peer_stopped():
         stopped.set()
 
     def fetch(batch):
         country, ids = batch
         if stopped.is_set():
             return {}, dict(error='workflow_stop', throttled=True)
-        if time.time() > target + 6:
-            raise TimeoutError('Missed lookup window')
         try:
             return ios_metadata.lookup(ids, country.lower()), {}
         except ios_metadata.Throttled as exc:
@@ -290,6 +250,9 @@ def lookup_partition(rows):
             found[app] = matches.get(app, dict(state='unknown', **error))
         print(f'Batch {n}/{len(chunks)} · {country} · {len(ids)} IDs · '
               f'{error.get("error", "processed")}', flush=True)
+    games = sum(item['state'] == 'game' for item in found.values())
+    unknown = sum(item['state'] == 'unknown' for item in found.values())
+    print(f'Lookup complete: {games} games, {len(rows)-games-unknown} non-games, {unknown} unresolved', flush=True)
     return [{**row, **found[row['id']]} for row in rows], stopped.is_set()
 
 
@@ -340,4 +303,4 @@ def work():
 
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'collect': collect, 'schedule': schedule, 'work': work}[sys.argv[1]]()
+    {'prepare': prepare, 'collect': collect, 'work': work}[sys.argv[1]]()

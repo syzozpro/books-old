@@ -46,7 +46,6 @@ jobs:
     timeout-minutes: 360
     outputs:
       slots: ${{ steps.plan.outputs.slots }}
-      schedule: ${{ steps.schedule.outputs.schedule }}
       collect: ${{ steps.plan.outputs.collect }}
       stopped: ${{ steps.lookup.outputs.stopped }}
     steps:
@@ -99,12 +98,6 @@ jobs:
         if: steps.plan.outputs.collect == 'true'
         env:
           IOS_SLOTS: ${{ steps.plan.outputs.slots }}
-      - id: schedule
-        name: Schedule storefront batches
-        if: steps.plan.outputs.collect == 'true'
-        env:
-          IOS_BATCHES: ${{ steps.plan.outputs.batches }}
-        run: python -m catalog_pipeline.ios_flow schedule
   workers:
     name: iOS collector ${{ matrix.worker }}
     needs: prepare
@@ -132,7 +125,6 @@ jobs:
           WORKER_SLOT: ${{ matrix.worker }}
           IOS_ENRICH: ${{ inputs.enrich }}
           IOS_STOPPED: ${{ needs.prepare.outputs.stopped }}
-          IOS_SCHEDULE: ${{ needs.prepare.outputs.schedule }}
           IOS_ACTION_TOKEN: ${{ github.token }}
           STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
         run: python -m catalog_pipeline.ios_flow work

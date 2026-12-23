@@ -42,9 +42,6 @@ class Flow(unittest.TestCase):
                 flow.emit(dest, dict(id=str(app), country=country))
         flow.prepare()
         os.environ['IOS_SLOTS'] = json.dumps(self.outputs()['slots'])
-        os.environ['IOS_BATCHES'] = str(self.outputs()['batches'])
-        flow.schedule()
-        os.environ['IOS_SCHEDULE'] = json.dumps(self.outputs()['schedule'])
 
     def worker(self, slot=0):
         os.environ['WORKER_SLOT'] = str(slot)
@@ -98,17 +95,19 @@ class Flow(unittest.TestCase):
             self.assignment([(123, 'us'), (123, 'cn')])
         self.assertFalse(Path('plan.enc').exists())
 
-    def test_shared_lookup_schedule(self):
-        for batches in [1, 20, 51, 60, 287, 305, 480]:
-            slots = min(60,batches)
-            calls=[]
-            for slot in range(slots):
-                count=len(range(slot,batches,slots))
-                t=flow.lookup_window(1000,batches,slot,count,999)
-                calls.extend([t]*count)
-                self.assertGreater(flow.lookup_window(1000,batches,slot,count,t+10),t+10)
-            self.assertEqual(len(calls),batches)
-            self.assertTrue(all(b-a-6>=60 for a,b in zip(calls,calls[20:])))
+    @patch.object(flow, 'peer_stopped', return_value=False)
+    @patch.object(flow.time, 'sleep', side_effect=AssertionError('Unexpected lookup delay'))
+    @patch.object(ios_metadata, 'lookup')
+    def test_first_and_last_workers_start_without_scheduling(self, lookup, sleep, stopped):
+        self.assignment((n,'US') for n in range(1,50001))
+        flow.collect()
+        lookup.assert_not_called()
+        lookup.side_effect=lambda ids,cc: {app:dict(state='non_game') for app in ids}
+        for slot in (0,59):
+            rows=self.worker(slot)
+            self.assertTrue(rows and all(r['state']=='non_game' for r in rows))
+        self.assertEqual(lookup.call_count,9)
+        sleep.assert_not_called()
 
     @patch.object(ios_discovery, 'collect_sitemaps')
     def test_discovery(self, discover):
@@ -162,7 +161,7 @@ class Flow(unittest.TestCase):
         lookup.side_effect = reply
         rows = self.worker(0)
         self.assertEqual([1,200], sorted(len(c.args[0]) for c in lookup.call_args_list))
-        sleep.assert_called_once()
+        sleep.assert_not_called()
         self.assertEqual('TimeoutError',rows[0]['error'])
         self.assertEqual(900,rows[-1]['retry_after'])
         self.assertTrue(Path('lookup-stop.txt').exists())
