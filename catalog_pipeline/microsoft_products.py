@@ -8,6 +8,7 @@ import re
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from .microsoft_recovery import Recovery
 
 ROOT = 'https://displaycatalog.mp.microsoft.com/v7.0/products?market=US&languages=en-US&bigIds='
 
@@ -74,7 +75,11 @@ def fetch(ids):
 def parse(ids,products):
     rows = {}
     for product in products:
-        row = convert(product)
+        try:
+            row = convert(product)
+        except (TypeError,AttributeError,KeyError,ValueError):
+            # One bad record stays unresolved without dropping its neighbors.
+            continue
         pid = row['id']
         if pid not in ids or pid in rows:
             raise ValueError('Unexpected product in batch')
@@ -97,16 +102,18 @@ def extended_product(pid):
     return dict(row,id=pid)
 
 
-def collect(directory, sitemap_batches=0, xp_pages=0, plan=None):
+def collect(directory, sitemap_batches=0, xp_pages=0, plan=None, recovery=None, pending=()):
+    recovery = recovery or Recovery()
+    pending = set(pending)
     ids, regular, extended = [], [], []
     sampled = set(json.loads(plan.read_text())['sample']) if plan else set()
     with gzip.open(directory/'inventory.jsonl.gz','rt') as source:
         for row in map(json.loads,source):
             if len(row['id']) != 12:
-                if xp_pages and row['id'] not in sampled and row['id'].startswith('xp'):
+                if (xp_pages or row['id'] in pending) and row['id'] not in sampled and row['id'].startswith('xp'):
                     extended.append(row['id'])
                 continue
-            if 'collection' in row['sources'] or 'xbox_pc' in row['sources']:
+            if row['id'] in pending or 'collection' in row['sources'] or 'xbox_pc' in row['sources']:
                 ids.append(row['id'])
             elif sitemap_batches and row['id'] not in sampled:
                 regular.append(row['id'])
@@ -123,20 +130,35 @@ def collect(directory, sitemap_batches=0, xp_pages=0, plan=None):
     todo.extend([pid for pid in regular if pid not in rows][:50*sitemap_batches])
     with output.open('a', encoding='utf8') as fp:
         for start in range(0,len(todo),50):
+            if 'products' in recovery.stopped:
+                recovery.failures['products/deferred_ids'] += len(todo)-start
+                break
             time.sleep(1.5)
-            for row in fetch(todo[start:start+50]):
+            batch = todo[start:start+50]
+            results = recovery.get('products',lambda:fetch(batch))
+            if results is None:
+                recovery.failures['products/failed_ids'] += len(batch)
+                continue
+            for row in results:
                 fp.write(json.dumps(row,ensure_ascii=False,separators=(',',':'))+'\n')
                 rows[row['id']] = row['state']
             fp.flush()
             if start%500==0:
                 print(len(rows),'processed',flush=True)
-        for pid in [key for key in extended if key not in rows][:xp_pages]:
+        for pid in [key for key in extended if key not in rows][:xp_pages+len(pending)]:
+            if 'store_pages' in recovery.stopped:
+                recovery.failures['store_pages/deferred'] += 1
+                continue
             time.sleep(2)
-            row = extended_product(pid)
+            row = recovery.get('store_pages',lambda:extended_product(pid))
+            if row is None:
+                continue
             fp.write(json.dumps(row,ensure_ascii=False,separators=(',',':'))+'\n')
             fp.flush()
             rows[pid] = row['state']
-    print(dict(Counter(rows.values())))
+    counts = dict(Counter(rows.values()))
+    print(counts,dict(recovery.failures))
+    return counts
 
 
 if __name__ == '__main__':

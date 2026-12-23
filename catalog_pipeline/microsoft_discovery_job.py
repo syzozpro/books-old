@@ -9,23 +9,35 @@ import tempfile
 
 from . import microsoft_sources as sources, microsoft_products as products
 from .artifact_crypto import transform
+from .microsoft_recovery import Recovery
 
 
-def gather(root, smoke=False):
-    sources.snapshot(root)
+def gather(root, smoke=False, pending=()):
+    recovery = Recovery()
+    sources.snapshot(root,recovery)
     directory = root/'discovery'
-    env = os.environ.copy()
+    env = {k:v for k,v in os.environ.items() if k in ('HOME','PATH','NODE_PATH','CHROME_PATH','TMPDIR')}
     if smoke:
         env['MS_PC_PAGES'] = '1'
-    subprocess.run(['node','microsoft_pc.cjs',str(directory/'pc.json')],check=True,env=env)
-    pc = json.loads((directory/'pc.json').read_text())
-    if not smoke and len(pc['products']) < pc['total']:
+    recovery.get('pc',lambda:subprocess.run(['node','microsoft_pc.cjs',str(directory/'pc.json')],
+                                             check=True,env=env,timeout=120 if smoke else 1800))
+    pc = directory/'pc.json'
+    if not smoke and pc.exists() and not recovery.failures.get('pc/CalledProcessError'):
         for tag, sort in [('za','Title: Z-A'),('az','Title: A-Z')]:
-            subprocess.run(['node','microsoft_pc.cjs',str(directory/('pc-'+tag+'.json')),sort],
-                           check=True,env=dict(env,MS_PC_PAGES='12'))
-    sources.collect(root,limit=2 if smoke else None)
-    sources.combine(root)
-    products.collect(root)
+            recovery.get('pc_'+tag,lambda:subprocess.run(
+                ['node','microsoft_pc.cjs',str(directory/('pc-'+tag+'.json')),sort],
+                check=True,env=dict(env,MS_PC_PAGES='12'),timeout=150))
+    if 'sitemap' not in recovery.stopped:
+        sources.collect(root,limit=2 if smoke else None,recovery=recovery)
+    else:
+        recovery.stopped.add('store_pages')
+    sources.combine(root,recovery)
+    counts = products.collect(root,recovery=recovery,pending=pending)
+    report = json.loads((root/'inventory.json').read_text())
+    report.update(failures=dict(recovery.failures), outcomes=counts)
+    (root/'inventory.json').write_text(json.dumps(report))
+    if recovery.failures or not report['pc_listing_finished'] or report['collection_errors']:
+        print('::warning::Partial Microsoft coverage. Valid records retained. See coverage report.')
 
 
 def package(root, output):
@@ -52,4 +64,7 @@ if __name__ == '__main__':
             transform(path,'ms-discovery.enc',os.environ['ARTIFACT_KEY'],
                       'microsoft-discovery/'+os.environ['GITHUB_RUN_ID'])
     else:
-        gather(root,args.action=='sample')
+        pending = os.environ.get('MS_PENDING','').split()
+        if len(pending)>3000 or any(not sources.PID.fullmatch(pid) for pid in pending):
+            raise ValueError('Invalid pending IDs')
+        gather(root,args.action=='sample',pending)

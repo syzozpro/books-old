@@ -99,11 +99,25 @@ def build(db, root, sample, previous=False):
     for row in sample:
         apply_result(db, row)
     seen = set()
+    rejected = 0
     with gzip.open(str(root / 'products.jsonl.gz'), 'rt', encoding='utf8') as f:
         for row in map(json.loads, f):
             if row['id'] in seen or row['state'] not in ('game','non_game','unknown','unreturned'):
                 raise ValueError('Invalid batch result')
             seen.add(row['id'])
+            if previous:
+                old = db.execute('SELECT state FROM candidates WHERE id=?',(row['id'],)).fetchone()
+                if old and old[0] in ('game','non_game') and row['state'] in ('game','non_game') and old[0]!=row['state']:
+                    rejected += 1
+                    continue
+            if row['state']=='game':
+                record = row.get('record')
+                if (not isinstance(record,dict) or not isinstance(record.get('title'),str)
+                        or not record['title'].strip() or any(not isinstance(record.get(k),str)
+                        for k in ('description','categoryId','developerName','publisherName','releaseDateUtc')
+                        if record.get(k) is not None) or record.get('isBundle') not in (None,True,False)):
+                    rejected += 1
+                    continue
             apply_result(db, row)
     db.execute("INSERT INTO search(search) VALUES('rebuild')")
     db.execute("INSERT INTO search(search) VALUES('optimize')")
@@ -118,7 +132,8 @@ def build(db, root, sample, previous=False):
     if (not games or games != stats.get('game') or db.execute('PRAGMA integrity_check').fetchone() != ('ok',)):
         raise ValueError('Invalid staged index')
     db.commit()
-    return dict(states=stats, games=games, extra=extra, bundles=bundles, unknown_bundle=unknown)
+    return dict(states=stats, games=games, extra=extra, bundles=bundles, unknown_bundle=unknown,
+                rejected=rejected, candidates=sum(stats.values()))
 
 
 def publish(root, run, merge=False):
@@ -141,6 +156,7 @@ def publish(root, run, merge=False):
         stats['bytes'] = path.stat().st_size
         path.replace(target)
         print(json.dumps(stats, sort_keys=True))
+        return stats
 
 
 if __name__ == '__main__':

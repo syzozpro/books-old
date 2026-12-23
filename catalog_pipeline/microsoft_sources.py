@@ -12,6 +12,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
+from .microsoft_recovery import Recovery
 
 APP = 'https://apps.microsoft.com/'
 PC = 'https://www.xbox.com/en-us/games/all-games/pc?PlayWith=PC'
@@ -19,34 +20,40 @@ PID = re.compile('[a-z0-9]{12,14}')
 COLLECTION = re.compile(r'https://apps\.microsoft\.com/collections/(?:computed/games/|curated/)[a-zA-Z0-9%&.\-_/]+')
 
 
-def snapshot(directory):
+def snapshot(directory, recovery=None):
     """Use a fresh directory per snapshot. Never mix segments from different inventories."""
     from .microsoft_store import ROOT, PART, locations, read
     directory.mkdir(parents=True, exist_ok=False)
     (directory/'discovery').mkdir()
-    index = read(ROOT, 2_000_000)
-    urls = locations(index, 'sitemapindex')
-    if len(set(urls)) != len(urls) or not all(PART.fullmatch(url) for url in urls):
-        raise ValueError('Invalid sitemap index')
+    recovery = recovery or Recovery()
+    def get_index():
+        urls = locations(read(ROOT, 2_000_000), 'sitemapindex')
+        if len(set(urls)) != len(urls) or not all(PART.fullmatch(url) for url in urls):
+            raise ValueError('Invalid sitemap index')
+        return urls
+    urls = recovery.get('sitemap', get_index) or []
+    index = ET.Element('sitemapindex')
     for url in urls:
-        for delay in (0, 5, 20):
-            time.sleep(delay)
-            try:
-                body = read(url,55_000_000)
-                locations(body,'urlset')
-                break
-            except ET.ParseError:
-                # A segment can be truncated while Microsoft republishes the sitemap.
-                if delay == 20:
-                    raise
+        def segment():
+            body = read(url,55_000_000)
+            locations(body,'urlset')
+            return body
+        body = recovery.get('sitemap',segment)
+        if body is None:
+            continue
         (directory/('part-'+url.rsplit('-',1)[1]+'.xml')).write_bytes(body)
-    (directory/'root.xml').write_bytes(index)
+        ET.SubElement(ET.SubElement(index,'sitemap'),'loc').text = url
+    if len(index):
+        ET.ElementTree(index).write(directory/'root.xml')
+    return len(index)
 
 
-def inventory(directory):
+def inventory(directory, recovery=None):
     def locs(path):
         return [x.findtext('{*}loc') for x in ET.parse(path).getroot()]
     ids, urls = set(), set()
+    if recovery and not (directory/'root.xml').exists():
+        return ids, []
     parts = locs(directory/'root.xml')
     if not parts or len(set(parts)) != len(parts):
         raise ValueError('Invalid index')
@@ -58,6 +65,9 @@ def inventory(directory):
             if link.startswith(APP+'detail/'):
                 pid = link.split('/')[-1].lower()
                 if not PID.fullmatch(pid):
+                    if recovery:
+                        recovery.failures['sitemap/invalid_id'] += 1
+                        continue
                     raise ValueError('Unexpected ID')
                 ids.add(pid)
             if COLLECTION.fullmatch(link) and ('/computed/games/' in link or 'game' in link.split('/')[-1]):
@@ -88,8 +98,8 @@ def cache_name(url):
     return hashlib.sha256(url.encode()).hexdigest()+'.json'
 
 
-def collect(directory, start=0, limit=None):
-    _, urls = inventory(directory)
+def collect(directory, start=0, limit=None, recovery=None):
+    _, urls = inventory(directory,recovery)
     cache = directory/'collections'
     cache.mkdir(exist_ok=True)
     stop = threading.Event()
@@ -114,7 +124,7 @@ def collect(directory, start=0, limit=None):
             if exc.code in (403,404,410):
                 target.with_suffix('.status').write_text(str(exc.code))
             return 'http_'+str(exc.code)
-        except (ValueError,OSError) as exc:
+        except (ValueError,TypeError,OSError,AttributeError) as exc:
             return type(exc).__name__
         if not items:
             return 'no_list'
@@ -130,10 +140,12 @@ def collect(directory, start=0, limit=None):
             if i%25==0:
                 print(i,dict(totals),flush=True)
     print('Collection outcomes',dict(totals))
+    if recovery and stop.is_set():
+        recovery.stopped.add('store_pages')
 
 
-def combine(directory):
-    original, urls = inventory(directory)
+def combine(directory, recovery=None):
+    original, urls = inventory(directory,recovery)
     candidates = {pid:{'sources':['sitemap']} for pid in original}
     collections = set()
     pages = 0
@@ -155,21 +167,35 @@ def combine(directory):
                 row['sources'].append('collection')
             row['name'] = name
             row.setdefault('collections',[]).append(url.split('/collections/')[1])
-    pc = json.loads((directory/'discovery/pc.json').read_text())
-    if pc['url'] != PC or not pc['products']:
-        raise ValueError('Invalid PC listing')
+    def listing_file(path):
+        data = json.loads(path.read_text())
+        if data['url'] != PC or not isinstance(data['products'],dict) or not data['products']:
+            raise ValueError('Invalid PC listing')
+        return data
+    path = directory/'discovery/pc.json'
+    pc = recovery.get('pc_file',lambda:listing_file(path)) if recovery and path.exists() else (
+        None if recovery else listing_file(path))
+    if not pc:
+        pc = dict(products={},links=0,total=None)
     products = pc['products'].copy()
     for path in sorted((directory/'discovery').glob('pc-*.json')):
-        extra = json.loads(path.read_text())
-        if extra['url'] != PC:
-            raise ValueError('Invalid supplemental listing')
+        extra = recovery.get('pc_file',lambda:listing_file(path)) if recovery else listing_file(path)
+        if not extra:
+            continue
         products.update(extra['products'])
     for pid,item in products.items():
-        if not item['url'].lower().startswith('https://www.xbox.com/en-us/games/store/') or item['url'].lower().rstrip('/').split('/')[-1] != pid:
+        link = str(item.get('url','')).lower() if isinstance(item,dict) else ''
+        if not PID.fullmatch(pid) or not link.startswith('https://www.xbox.com/en-us/games/store/') or link.rstrip('/').split('/')[-1] != pid:
+            if recovery:
+                recovery.failures['pc/invalid_link'] += 1
+                continue
             raise ValueError('Unexpected Xbox product link')
         row = candidates.setdefault(pid,dict(sources=[]))
         row['sources'].append('xbox_pc')
-        row.update(name=item['name'] or row.get('name'), xbox=item['url'])
+        row.update(name=item.get('name') or row.get('name'), xbox=item['url'])
+    products = {pid for pid,row in candidates.items() if 'xbox_pc' in row['sources']}
+    if not candidates:
+        raise ValueError('No usable source inventory')
     stats = dict(sitemap=len(original), collections_parsed=pages, collections_planned=len(urls),
                  collection_errors=dict(errors), pc_link_gap=pc['links']-len(pc['products']),
                  pc_listing_finished=pc['links']==pc['total'] and not pc.get('unmatched'),

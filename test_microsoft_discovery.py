@@ -6,10 +6,15 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
+from urllib.error import HTTPError
+from xml.etree.ElementTree import ParseError
 
 from catalog_pipeline import microsoft_products as products, microsoft_sources as sources
 from host import microsoft_stage as stage
+from host import microsoft_sync as sync
+from catalog_pipeline.microsoft_recovery import Recovery
+from catalog_pipeline.microsoft_discovery_job import package
 
 
 class DiscoveryTest(unittest.TestCase):
@@ -77,3 +82,69 @@ class DiscoveryTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 stage.publish(self.root,None)
             self.assertEqual(path.read_bytes(),original)
+
+    @patch('time.sleep')
+    def test_partial_and_retry(self, sleep):
+        recovery = Recovery()
+        reader = Mock(side_effect=[TimeoutError(),ParseError('partial'),42])
+        self.assertEqual(recovery.get('sitemap',reader),42)
+        self.assertEqual(reader.call_count,3)
+        for status in [403,429,503]:
+            reader = Mock(side_effect=HTTPError('test',status,'',{},None))
+            for _ in range(2):
+                self.assertIsNone(recovery.get(str(status),reader))
+            reader.assert_called_once()
+        self.assertEqual(recovery.get('other',lambda:7),7)
+
+    @patch('time.sleep')
+    def test_batch_failure_isolated(self, sleep):
+        with gzip.open(self.root/'inventory.jsonl.gz','wt') as f:
+            for i in range(51):
+                print(json.dumps(dict(id=str(i).zfill(12),sources=['xbox_pc'])),file=f)
+        recovery = Recovery()
+        with patch.object(products,'fetch',side_effect=[ValueError(),[dict(id='000000000050',state='non_game')]]):
+            counts = products.collect(self.root,recovery=recovery)
+        self.assertEqual(counts,{'non_game':1})
+        self.assertEqual(recovery.failures['products/failed_ids'],50)
+        self.assertEqual(products.parse([self.pid],[None,self.product])[0]['state'],'game')
+
+    def test_server_partial_merge(self):
+        self.snapshot([self.game])
+        with redirect_stdout(io.StringIO()):
+            stage.publish(self.root,None)
+        incoming = self.root/'discovery/products.jsonl'
+        incoming.write_text('')
+        report = json.loads((self.root/'inventory.json').read_text())
+        report.update(outcomes={},pc_ids=0,sitemap=1)
+        (self.root/'inventory.json').write_text(json.dumps(report))
+        with gzip.open(self.root/'inventory.jsonl.gz','wt') as f:
+            print(json.dumps(dict(id='b'*12,sources=['sitemap'])),file=f)
+        path = self.root/'sealed-test.gz'
+        package(self.root,path)
+        other = self.root.parent/'received'
+        other.mkdir()
+        sync.unpack(path,other)
+        with redirect_stdout(io.StringIO()):
+            stats = stage.publish(other,None,merge=True)
+        self.assertEqual(stats['states'],{'game':1,'pending':1})
+        path.write_bytes(path.read_bytes()[:-5])
+        with self.assertRaises((EOFError,ValueError,OSError)):
+            sync.unpack(path,other)
+
+    def test_xbox_only(self):
+        pc = dict(url=sources.PC,total=3,links=1,products={
+            self.pid:dict(url='https://www.xbox.com/en-us/games/store/game/'+self.pid)})
+        (self.root/'discovery/pc.json').write_text(json.dumps(pc))
+        sources.combine(self.root,Recovery())
+        report = json.loads((self.root/'inventory.json').read_text())
+        self.assertEqual(report['pc_ids'],1)
+        self.assertFalse(report['pc_listing_finished'])
+
+    def test_segment_only(self):
+        (self.root/'root.xml').write_text('<sitemapindex><sitemap><loc>'+sources.APP+
+            'sitemap/segmented?segment=sitemap-part-1</loc></sitemap></sitemapindex>')
+        (self.root/'part-1.xml').write_text('<urlset><url><loc>'+sources.APP+'detail/'+self.pid+'</loc></url></urlset>')
+        sources.combine(self.root,Recovery())
+        report = json.loads((self.root/'inventory.json').read_text())
+        self.assertEqual(report['sitemap'],1)
+        self.assertEqual(report['pc_ids'],0)
