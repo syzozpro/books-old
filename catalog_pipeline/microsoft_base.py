@@ -31,8 +31,23 @@ def collect(ids, kind, slot):
     lock = threading.Lock()
     stopped = threading.Event()
     failures = Counter()
-    next_start = time.monotonic() + slot/WORKERS
+    started = time.monotonic()
+    next_start = started + slot/WORKERS
     consecutive = 0
+    done = threading.Event()
+
+    def progress():
+        with lock:
+            states = Counter(row['state'] for row in rows.values())
+            message = dict(phase=kind, slot=slot, checked=len(rows), total=len(ids),
+                           games=states['game'], non_games=states['non_game'],
+                           remaining=len(ids)-len(rows), errors=dict(failures),
+                           elapsed_seconds=round(time.monotonic()-started))
+        print(json.dumps(message),flush=True)
+
+    def heartbeat():
+        while not done.wait(30):
+            progress()
 
     def lane(n, _rpc, _play, deadline):
         nonlocal next_start, consecutive
@@ -63,7 +78,15 @@ def collect(ids, kind, slot):
                 rows.update((item['id'],item) for item in result)
         return dict(phases=[kind],discovery_pages=0)
 
-    run_lanes(LANES,None,lane,4800)
+    progress()
+    monitor = threading.Thread(target=heartbeat,daemon=True)
+    monitor.start()
+    try:
+        run_lanes(LANES,None,lane,4800)
+    finally:
+        done.set()
+        monitor.join()
+        progress()
     print('Outcomes',dict(Counter(r['state'] for r in rows.values())),
           'errors',dict(failures),'deferred',len(ids)-len(rows))
     return [rows.get(pid,dict(id=pid,state='deferred')) for pid in ids]

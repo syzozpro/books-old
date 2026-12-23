@@ -1,3 +1,6 @@
+import io
+import json
+from contextlib import redirect_stdout
 from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -5,6 +8,16 @@ from catalog_pipeline import microsoft_base as ms
 
 
 class BaseTest(TestCase):
+    def test_progress(self):
+        ids = ['a'*12,'b'*12]
+        rows = [dict(id=pid,state='non_game') for pid in ids]
+        with patch.object(ms,'fetch',return_value=rows), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(ms.collect(ids,'catalog',0),rows)
+        progress = [json.loads(s) for s in output.getvalue().splitlines() if '"checked":' in s]
+        self.assertEqual([x['remaining'] for x in progress],[2,0])
+        self.assertEqual(progress[-1]['non_games'],2)
+        self.assertNotIn(ids[0],output.getvalue())
+
     def test_storefront(self):
         from catalog_pipeline.microsoft_products import storefront
         pid = 'xp'+'x'*12
