@@ -154,6 +154,24 @@ def prepare():
     print('Discovery candidates',len(candidates),'game updates',len(updates),'slots',slots)
 
 
+def verify():
+    from unittest.mock import patch
+    write('assignment.enc','assignment',dict(charts=False,count=0))
+    with patch.object(ios_discovery,'collect_sitemaps',return_value=dict(
+            seeds={},complete=True,stopped=False)):
+        prepare()
+    info=next(read('internal.enc','internal'))
+    assigned=set()
+    for slot in range(info['slots']):
+        for row in read(f'partitions/{slot}.enc',f'input:{slot}'):
+            if row['id'] in assigned or row['update']:
+                raise ValueError('Unexpected partition entry')
+            assigned.add(row['id'])
+    if len(assigned)!=info['count']:
+        raise ValueError('Missing partition entries')
+    print('Unique assigned IDs',len(assigned),'in',info['slots'],'partitions')
+
+
 def worker():
     s=int(os.environ['WORKER_SLOT'])
     rows=list(read(f'{s}.enc',f'input:{s}'))
@@ -163,9 +181,10 @@ def worker():
             state=row['state']
             if state=='game':
                 record=row['record']
-                if (record['id']!=row['id'] or record['country']!=row['country'] or
+                if (record['id']!=row['id'] or record['country'].upper()!=row['country'] or
                         '6014' not in record['genre_ids'] or not record.get('title')):
                     raise ValueError('Invalid game evidence')
+                record['country']=row['country']
                 flow.emit(games,dict(id=row['id'],country=row['country'],state='game',record=record))
             # Classification never goes into the host-facing file.
             flow.emit(marks,[row['id'],row['country'],state,int(row.get('retry_after') or 0),bool(row.get('throttled'))])
@@ -218,4 +237,4 @@ def finalize():
 
 
 if __name__=='__main__':
-    {'migrate':migrate,'prepare':prepare,'worker':worker,'finalize':finalize}[sys.argv[1]]()
+    {'migrate':migrate,'verify':verify,'prepare':prepare,'worker':worker,'finalize':finalize}[sys.argv[1]]()
