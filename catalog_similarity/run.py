@@ -19,7 +19,7 @@ from catalog_pipeline.artifact_crypto import transform
 
 HERE = Path(__file__).resolve().parent
 SHARDS = 60
-STORES = ('mobile', 'windows', 'itch')  # Same order as normalize.php's STORE_IDS.
+STORES = ('mobile', 'windows', 'itch', 'microsoft')  # Same order as normalize.php's STORE_IDS.
 FILES = {'catalog-migration/'+name for name in (
     'related-rank.php', 'related-title.php', 'related-text.php', 'description-score.php',
     'related-frequency.json')} | {'public_html/chart/'+name for name in ('game-name-check.php', 'similar-games.php')}
@@ -70,9 +70,10 @@ def normalize(chunk, work):
 
 def pack(exe, work, chunks, count):
     weights = json.loads((work/'catalog-migration/related-frequency.json').read_bytes())
-    # A previous snapshot may predate itch. Missing terms use the PHP
+    # A previous snapshot may predate a store. Missing terms use the PHP
     # ranker's rare-word weight, never another store's dictionary.
-    weights.setdefault('itch', {})
+    for store in STORES[2:]:
+        weights.setdefault(store, {})
     image = work/'catalog'
     with image.open('wb') as output, sp.Popen([exe], stdin=sp.PIPE, stdout=output) as child:
         with child.stdin as f:

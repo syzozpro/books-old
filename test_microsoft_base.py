@@ -5,6 +5,20 @@ from catalog_pipeline import microsoft_base as ms
 
 
 class BaseTest(TestCase):
+    def test_storefront(self):
+        from catalog_pipeline.microsoft_products import storefront
+        pid = 'xp'+'x'*12
+        record = dict(ProductId=pid.upper(),Title='Demo',ProductType='games',Price=0,
+                      Images=[dict(ImageType='logo',Url='https://example.com/logo.png')])
+        game = storefront(pid,record)['record']
+        self.assertEqual(game['price'],0)
+        self.assertEqual(game['iconUrl'],'https://example.com/logo.png')
+        self.assertNotIn('releaseDateUtc',game)
+        self.assertEqual(storefront(pid,dict(record,ProductType='APPLICATION'))['state'],'non_game')
+        self.assertEqual(storefront(pid,dict(record,IsPrivatePreview=True))['state'],'unknown')
+        with self.assertRaises(ValueError):
+            storefront('xp'+'y'*12,record)
+
     def test_coverage(self):
         ids = [str(n).zfill(12) for n in range(4031)]
         ids += ['xp'+str(n).zfill(12) for n in range(311)]

@@ -40,7 +40,7 @@ def collect(ids, kind, slot):
             with lock:
                 now = time.monotonic()
                 when = max(now,next_start)
-                next_start = when + 1
+                next_start = when + (1 if kind=='catalog' else 0.5)
             if when >= deadline or stopped.wait(when-now):
                 break
             batch = ids[start:start+chunk]
@@ -53,7 +53,7 @@ def collect(ids, kind, slot):
                 with lock:
                     failures[str(code or type(exc).__name__)] += len(batch)
                     consecutive += 1
-                    if code in (401,429,503) or consecutive>=3:
+                    if code in (401,403,429,503) or consecutive>=3:
                         stopped.set()
                     for pid in batch:
                         rows[pid]=dict(id=pid,state='http_403' if code==403 else 'unknown')

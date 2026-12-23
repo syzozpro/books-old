@@ -87,19 +87,46 @@ def parse(ids,products):
     return [rows.get(pid,dict(id=pid,state='unreturned')) for pid in ids]
 
 
+def storefront(pid, product):
+    if str(product.get('ProductId')).lower()!=pid:
+        raise ValueError('Wrong Store product')
+    kind = str(product.get('ProductType','')).lower()
+    if product.get('IsPrivatePreview') or not product.get('Title'):
+        return dict(id=pid,state='unknown')
+    if kind not in ('game','games'):
+        return dict(id=pid,state='non_game' if kind in ('application','applications','app','apps') else 'unknown')
+    record = dict(productId=pid,url='https://apps.microsoft.com/detail/'+pid)
+    for field in ('Title','Description','DeveloperName','PublisherName','PublisherId','LastUpdateDateUtc',
+                  'CategoryId','Categories','AverageRating','RatingCount','ShortDescription','Price',
+                  'DisplayPrice','HasAddOns','HasThirdPartyIAPs','SupportedLanguages','Language'):
+        if product.get(field) not in (None,'',[]):
+            record[field[0].lower()+field[1:]] = product[field]
+    art = {}
+    for image in product.get('Images') or []:
+        url = https(image.get('Url'))
+        if url:
+            art.setdefault(str(image.get('ImageType')).lower(),[]).append(url)
+    for key, field in [('logo','iconUrl'),('boxart','boxArtUrl'),('poster','posterArtUrl')]:
+        if key in art:
+            record[field]=art[key][0]
+    record['screenshots']=list(dict.fromkeys(art.get('screenshot',[])))
+    return dict(id=pid,state='game',record=record)
+
+
 def extended_product(pid):
-    from .microsoft_store import DETAIL, parse as parse_page, read
     if not re.fullmatch('xp[a-z0-9]{12}',pid):
         raise ValueError('Unexpected extended ID')
+    url = 'https://storeedgefd.dsx.mp.microsoft.com/v9.0/products/'+pid+'?market=US&locale=en-us&deviceFamily=Windows.Desktop'
     try:
-        row = parse_page(pid,read(DETAIL + pid + '?hl=en-US&gl=US',5_000_000))
+        with urlopen(Request(url,headers={'User-Agent':'SyzozCatalog/1.0 (+https://syzoz.com)'}),timeout=25) as response:
+            raw = response.read(5_000_001)
+            if response.url!=url or response.status!=200 or len(raw)>5_000_000:
+                raise ValueError('Unexpected Store response')
+            return storefront(pid,json.loads(raw)['Payload'])
     except HTTPError as exc:
         if exc.code not in (404,410):
             raise
         return dict(id=pid,state='unreturned')
-    if row['state'] not in ('game','non_game'):
-        return dict(id=pid,state='unknown')
-    return dict(row,id=pid)
 
 
 def collect(directory, sitemap_batches=0, xp_pages=0, plan=None, recovery=None, pending=()):
