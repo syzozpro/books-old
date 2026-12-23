@@ -11,24 +11,17 @@ on:
         type: string
       mode:
         type: choice
-        options: [smoke, seed, discovery, full, incremental]
-        default: smoke
+        options: [games, migrate]
+        default: games
       input_tag:
-        description: Encrypted assignment release for full and incremental runs
+        description: Encrypted verified game refresh list
         type: string
-      country:
-        description: Additional chart storefront
+      previous:
+        description: Prior GitHub checkpoint run
         type: string
-        default: US
-      limit:
-        description: Chart IDs or discovery shards (0 uses mode default)
+      legacy:
+        description: Historic run references for one-time migration
         type: string
-        default: '0'
-      enrich:
-        description: Fetch game pages (auto enables smoke and seed)
-        type: choice
-        options: [auto, 'yes', 'no']
-        default: auto
 permissions:
   contents: read
   actions: read
@@ -41,13 +34,9 @@ env:
   IOS_MODE: ${{ inputs.mode }}
   PLAY_REQUEST_PARALLELISM: '50'
 jobs:
-  prepare:
+  migrate:
+    if: inputs.mode == 'migrate'
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    outputs:
-      slots: ${{ steps.plan.outputs.slots }}
-      collect: ${{ steps.plan.outputs.collect }}
-      stopped: ${{ steps.lookup.outputs.stopped }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,44 +45,63 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install cryptography==46.0.7
-      - name: Download encrypted host assignments
-        if: inputs.mode == 'full' || inputs.mode == 'incremental'
+      - name: Recover existing classifications without Apple requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEGACY: ${{ inputs.legacy }}
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.ios_games migrate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-checkpoint
+          path: queue.enc
+          if-no-files-found: error
+          retention-days: 90
+  prepare:
+    if: inputs.mode == 'games'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    outputs:
+      slots: ${{ steps.plan.outputs.slots }}
+      collect: ${{ steps.plan.outputs.collect }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - name: Download verified games
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.input_tag }}
         run: |
-          [[ "$INPUT_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]+$ ]]
+          [[ "$INPUT_TAG" =~ ^ios-input-[a-f0-9]{24}$ ]]
           gh release download "$INPUT_TAG" --pattern assignment.enc
+      - uses: actions/download-artifact@v4
+        if: inputs.previous != ''
+        with:
+          name: ios-checkpoint
+          run-id: ${{ inputs.previous }}
+          github-token: ${{ github.token }}
       - id: plan
         env:
           STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
-          IOS_COUNTRY: ${{ inputs.country }}
-          IOS_LIMIT: ${{ inputs.limit }}
-        run: python -m catalog_pipeline.ios_flow prepare
+          PREVIOUS: ${{ inputs.previous }}
+        run: python -m catalog_pipeline.ios_games prepare
       - uses: actions/upload-artifact@v4
-        if: always() && hashFiles('status.enc') != ''
         with:
-          name: catalog-plan-${{ inputs.cycle }}-ios
-          path: |
-            plan.enc
-            charts.enc
-            status.enc
+          name: ios-internal
+          path: internal.enc
           if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
+          retention-days: 7
       - name: Install pinned partition uploader
         if: steps.plan.outputs.collect == 'true'
         working-directory: .github/actions/ios-partitions
         run: |
           cp ../play-sitemaps/package*.json .
           npm ci --ignore-scripts --no-audit --no-fund
-      - id: lookup
-        name: Partition assignments or load chart seeds
-        if: steps.plan.outputs.collect == 'true'
-        env:
-          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
-          IOS_SLOTS: ${{ steps.plan.outputs.slots }}
-        run: python -m catalog_pipeline.ios_flow collect
       - uses: ./.github/actions/ios-partitions
         if: steps.plan.outputs.collect == 'true'
         env:
@@ -120,14 +128,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: ios-input-${{ inputs.cycle }}-${{ matrix.worker }}
-      - name: Process assigned games
+      - name: Classify candidates and refresh verified games
         env:
           WORKER_SLOT: ${{ matrix.worker }}
-          IOS_ENRICH: ${{ inputs.enrich }}
-          IOS_STOPPED: ${{ needs.prepare.outputs.stopped }}
           IOS_ACTION_TOKEN: ${{ github.token }}
           STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
-        run: python -m catalog_pipeline.ios_flow work
+        run: python -m catalog_pipeline.ios_games worker
       - name: Notify remaining collectors of throttling
         if: always() && hashFiles('lookup-stop.txt') != ''
         uses: actions/upload-artifact@v4
@@ -140,7 +146,56 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: catalog-result-${{ inputs.cycle }}-ios-${{ matrix.worker }}
+          overwrite: true
           path: result.enc
           if-no-files-found: error
           compression-level: 0
+          retention-days: 14
+      - run: touch delivered-${{ matrix.worker }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-marks-${{ matrix.worker }}
+          path: |
+            marks-*.enc
+            delivered-*
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+  finalize:
+    if: always() && !cancelled() && needs.prepare.result == 'success'
+    needs: [prepare, workers]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-internal
+      - uses: actions/download-artifact@v4
+        if: needs.prepare.outputs.collect == 'true'
+        with:
+          pattern: ios-marks-*
+          merge-multiple: true
+      - name: Keep rejections and retries on GitHub
+        env:
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.ios_games finalize
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-checkpoint
+          path: queue.enc
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-summary
+          path: summary.enc
+          overwrite: true
+          if-no-files-found: error
           retention-days: 14

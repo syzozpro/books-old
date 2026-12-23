@@ -169,7 +169,7 @@ def _game(item, app_id, country, observed_at):
         content_rating=_text(item.get('trackContentRating')) or _text(item.get('contentAdvisoryRating'))))
 
 
-def parse_lookup(ids, payload, country='us', observed_at=None):
+def parse_lookup(ids, payload, country='us', observed_at=None, *, known=()):
     """Key results by requested trackId. Unrelated media, missing and conflicting rows stay unknown."""
     country = _country(country)
     rows = {i: {'state': 'unknown'} for i in _batch(ids)}
@@ -195,7 +195,15 @@ def parse_lookup(ids, payload, country='us', observed_at=None):
                 _text(view) or '', re.I):
             continue
         primary = str(item.get('primaryGenreId'))
-        if not _text(item.get('trackName')) or not _ID.fullmatch(primary):
+        if not _text(item.get('trackName')):
+            continue
+        if app_id in known:
+            # Refresh the verified game directly. Never replace it with a
+            # conflicting listing or classify it as a rejected candidate.
+            if primary == '6014':
+                rows[app_id] = {'state': 'game', 'record': _game(item, app_id, country, observed_at)}
+            continue
+        if not _ID.fullmatch(primary):
             continue
         if primary != '6014':
             rows[app_id] = {'state': 'non_game'}
@@ -204,12 +212,12 @@ def parse_lookup(ids, payload, country='us', observed_at=None):
     return rows
 
 
-def lookup(ids, country='us', timeout=30):
+def lookup(ids, country='us', timeout=30, *, known=()):
     group = _batch(ids)
     url = f'https://itunes.apple.com/lookup?country={_country(country)}&limit={MAX_BATCH}&id={",".join(group)}'
     raw = _read(url, timeout, 32 * 1024 * 1024)
     payload = json.loads(raw) if raw is not None else {'resultCount': 0, 'results': []}
-    return parse_lookup(group, payload, country)
+    return parse_lookup(group, payload, country, known=known)
 
 
 def _script(html, name):

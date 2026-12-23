@@ -38,8 +38,8 @@ def binding(kind):
 
 
 @contextmanager
-def envelope(path, kind, read=False):
-    secret, context = os.environ['STEAM_SYNC_TOKEN'], binding(kind)
+def envelope(path, kind, read=False, *, identity=None):
+    secret, context = os.environ['STEAM_SYNC_TOKEN'], binding(kind) if identity is None else 'ios-checkpoint:'+identity
     with tempfile.TemporaryDirectory() as tmp:
         plain = Path(tmp) / 'rows.gz'
         if read:
@@ -225,6 +225,7 @@ def lookup_partition(rows):
     slot = int(os.environ['WORKER_SLOT'])
     print(f'Collector {slot}: {len(rows)} IDs, {len(chunks)} batches', flush=True)
     found = {}
+    updates = {row['id'] for row in rows if row.get('update')}
     stopped = Event()
     if peer_stopped():
         stopped.set()
@@ -234,6 +235,8 @@ def lookup_partition(rows):
         if stopped.is_set():
             return {}, dict(error='workflow_stop', throttled=True)
         try:
+            if updates:
+                return ios_metadata.lookup(ids, country.lower(), known=updates), {}
             return ios_metadata.lookup(ids, country.lower()), {}
         except ios_metadata.Throttled as exc:
             stopped.set()
@@ -244,7 +247,11 @@ def lookup_partition(rows):
             return {}, dict(error=type(exc).__name__)
 
     with ThreadPoolExecutor(max_workers=min(LANES, len(chunks))) as pool:
-        results = list(pool.map(fetch, chunks))
+        results = []
+        for offset in range(0,len(chunks),LANES):
+            if offset and not stopped.is_set() and peer_stopped():
+                stopped.set()
+            results.extend(pool.map(fetch, chunks[offset:offset+LANES]))
     for n, ((country, ids), (matches, error)) in enumerate(zip(chunks, results, strict=True), 1):
         for app in ids:
             found[app] = matches.get(app, dict(state='unknown', **error))
