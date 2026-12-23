@@ -28,7 +28,7 @@ def gather(root, smoke=False, pending=()):
                 ['node','microsoft_pc.cjs',str(directory/('pc-'+tag+'.json')),sort],
                 check=True,env=dict(env,MS_PC_PAGES='12'),timeout=150))
     if 'sitemap' not in recovery.stopped:
-        sources.collect(root,limit=2 if smoke else None,recovery=recovery)
+        recovery.get('collections',lambda:sources.collect(root,limit=2 if smoke else None,recovery=recovery))
     else:
         recovery.stopped.add('store_pages')
     sources.combine(root,recovery)

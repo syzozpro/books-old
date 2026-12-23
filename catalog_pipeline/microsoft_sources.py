@@ -3,6 +3,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
+from http.client import HTTPException
 import json
 from pathlib import Path
 import re
@@ -103,12 +104,13 @@ def collect(directory, start=0, limit=None, recovery=None):
     cache = directory/'collections'
     cache.mkdir(exist_ok=True)
     stop = threading.Event()
+    deadline = time.monotonic()+600
     forbidden = []
     def page(url):
         target = cache/cache_name(url)
         if target.exists() or target.with_suffix('.status').exists():
             return 'cached'
-        if stop.wait(0.6):
+        if time.monotonic() >= deadline or stop.wait(0.6):
             return 'deferred'
         try:
             request = Request(url+'?gl=US&hl=en-US', headers={'User-Agent':'SyzozCatalog/1.0 (+https://syzoz.com)'})
@@ -124,7 +126,7 @@ def collect(directory, start=0, limit=None, recovery=None):
             if exc.code in (403,404,410):
                 target.with_suffix('.status').write_text(str(exc.code))
             return 'http_'+str(exc.code)
-        except (ValueError,TypeError,OSError,AttributeError) as exc:
+        except (ValueError,TypeError,OSError,AttributeError,HTTPException) as exc:
             return type(exc).__name__
         if not items:
             return 'no_list'
@@ -142,6 +144,8 @@ def collect(directory, start=0, limit=None, recovery=None):
     print('Collection outcomes',dict(totals))
     if recovery and stop.is_set():
         recovery.stopped.add('store_pages')
+    if recovery:
+        recovery.failures.update({'collections/'+k:v for k,v in totals.items() if k not in ('parsed','cached')})
 
 
 def combine(directory, recovery=None):
@@ -156,11 +160,20 @@ def combine(directory, recovery=None):
             status = path.with_suffix('.status')
             errors[status.read_text() if status.exists() else 'unresolved'] += 1
             continue
-        data = json.loads(path.read_text())
-        if data['url'] != url:
-            raise ValueError('Unexpected collection')
+        try:
+            data = json.loads(path.read_text())
+            if data['url'] != url or not isinstance(data['items'],dict):
+                raise ValueError('Unexpected collection')
+        except (OSError,ValueError,TypeError,KeyError):
+            if not recovery:
+                raise
+            errors['invalid'] += 1
+            continue
         pages += 1
         for pid,name in data['items'].items():
+            if not PID.fullmatch(pid):
+                errors['invalid_id'] += 1
+                continue
             collections.add(pid)
             row = candidates.setdefault(pid,dict(sources=[]))
             if 'collection' not in row['sources']:
@@ -173,8 +186,9 @@ def combine(directory, recovery=None):
             raise ValueError('Invalid PC listing')
         return data
     path = directory/'discovery/pc.json'
-    pc = recovery.get('pc_file',lambda:listing_file(path)) if recovery and path.exists() else (
-        None if recovery else listing_file(path))
+    pc = None
+    if path.exists() or not recovery:
+        pc = recovery.get('pc_file',lambda:listing_file(path)) if recovery else listing_file(path)
     if not pc:
         pc = dict(products={},links=0,total=None)
     products = pc['products'].copy()

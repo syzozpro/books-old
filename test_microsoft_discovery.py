@@ -148,3 +148,28 @@ class DiscoveryTest(unittest.TestCase):
         report = json.loads((self.root/'inventory.json').read_text())
         self.assertEqual(report['sitemap'],1)
         self.assertEqual(report['pc_ids'],0)
+
+    def test_corrupt_collection_does_not_hide_valid_ids(self):
+        url = sources.APP+'collections/curated/new-games'
+        cache = self.root/'collections'
+        cache.mkdir()
+        (cache/sources.cache_name(url)).write_text('{')
+        with patch.object(sources,'inventory',return_value=({self.pid},[url])):
+            sources.combine(self.root,Recovery())
+        report = json.loads((self.root/'inventory.json').read_text())
+        self.assertEqual(report['collection_errors'],{'invalid':1})
+        self.assertEqual(report['unique'],1)
+
+    def test_time_budget_keeps_jobs_resumable(self):
+        self.snapshot([])
+        recovery = Recovery()
+        with patch('time.monotonic',side_effect=[0,2000]),patch.object(products,'fetch') as fetch:
+            products.collect(self.root,recovery=recovery)
+            fetch.assert_not_called()
+        self.assertEqual(recovery.failures['products/deferred_ids'],1)
+
+    @patch('time.sleep')
+    def test_read_retry_not_dispatch(self, sleep):
+        fn = Mock(side_effect=[TimeoutError(),'ok'])
+        self.assertEqual(sync.retry_read(fn),'ok')
+        self.assertEqual(fn.call_count,2)

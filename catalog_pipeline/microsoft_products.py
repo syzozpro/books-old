@@ -128,9 +128,10 @@ def collect(directory, sitemap_batches=0, xp_pages=0, plan=None, recovery=None, 
                 rows[row['id']] = row['state']
     todo = [pid for pid in ids if pid not in rows]
     todo.extend([pid for pid in regular if pid not in rows][:50*sitemap_batches])
+    deadline = time.monotonic()+1800
     with output.open('a', encoding='utf8') as fp:
         for start in range(0,len(todo),50):
-            if 'products' in recovery.stopped:
+            if 'products' in recovery.stopped or time.monotonic() >= deadline:
                 recovery.failures['products/deferred_ids'] += len(todo)-start
                 break
             time.sleep(1.5)
@@ -146,7 +147,7 @@ def collect(directory, sitemap_batches=0, xp_pages=0, plan=None, recovery=None, 
             if start%500==0:
                 print(len(rows),'processed',flush=True)
         for pid in [key for key in extended if key not in rows][:xp_pages+len(pending)]:
-            if 'store_pages' in recovery.stopped:
+            if 'store_pages' in recovery.stopped or time.monotonic() >= deadline:
                 recovery.failures['store_pages/deferred'] += 1
                 continue
             time.sleep(2)
