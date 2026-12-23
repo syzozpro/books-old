@@ -132,8 +132,11 @@ def prepare():
     # Remove them from discovery even when their refresh is not due yet.
     for app in known:
         queue.pop(app,None)
-    updates={app:cc for app,(cc,due) in known.items() if due<=now}
-    candidates={app:cc for app,(cc,due) in queue.items() if due<=now}
+    # An independent full refresh includes all known games and the one-day
+    # unresolved queue. Exclude the 90-day non-game entries.
+    refresh=options.get('refresh_all') is True
+    updates={app:cc for app,(cc,due) in known.items() if refresh or due<=now}
+    candidates={app:cc for app,(cc,due) in queue.items() if due<=now+(DAY if refresh else 0)}
     chunks = flow.listing_batches({**updates,**candidates})
     slots = min(flow.SLOTS,len(chunks)) if not stopped else 0
     Path('partitions').mkdir(exist_ok=True)
@@ -234,6 +237,11 @@ def finalize():
           slots=slots,charts=charts,partial=partial,remaining=info['count']-checked,
           retry=max(retry,3600 if info['stopped'] else 0),discovery=info['discovery']))
     print('Checked',checked,'of',info['count'],'games',sum(slots.values()),'unresolved',unknown)
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as report:
+            print('## App Store results',file=report)
+            print(f"Checked {checked:,} of {info['count']:,} listings. Verified {sum(slots.values()):,} games. "
+                  f"Unresolved {unknown:,}. Pending {info['count']-checked:,}.",file=report)
 
 
 if __name__=='__main__':

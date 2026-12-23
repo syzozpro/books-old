@@ -104,3 +104,15 @@ class Delivery(unittest.TestCase):
         summary,=jobs.read('summary.enc','summary')
         self.assertEqual(summary['assigned'],0)
         self.assertFalse(summary['partial'])
+
+    def test_independent_refresh(self):
+        import time
+        now=int(time.time())
+        with patch.dict(os.environ,GITHUB_RUN_ID='43'):
+            jobs.save_queue({'10':('US',0),'20':('US',now+jobs.DAY),'30':('US',now+90*jobs.DAY)},now+jobs.DAY)
+        with flow.envelope('assignment.enc','assignment') as f:
+            flow.emit(f,dict(charts=False,count=1,refresh_all=True))
+            flow.emit(f,['40','US',now+jobs.DAY])
+        jobs.prepare()
+        records=list(jobs.read('partitions/0.enc','input:0'))
+        self.assertEqual({r['id']:r['update'] for r in records},{'10':False,'20':False,'40':True})
