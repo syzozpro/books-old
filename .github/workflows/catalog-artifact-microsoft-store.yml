@@ -1,0 +1,152 @@
+name: Microsoft Store catalog size
+run-name: Microsoft Store catalog · size pilot
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: catalog-artifact-microsoft-store
+  cancel-in-progress: false
+env:
+  PLAY_REQUEST_PARALLELISM: '50'
+jobs:
+  store_index:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      snapshot: ${{ steps.index.outputs.snapshot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - run: python -m unittest test_microsoft_store
+      - id: index
+        run: python -m catalog_pipeline.microsoft_store index
+  store_files:
+    name: Microsoft Store sitemaps ${{ matrix.slot }}
+    needs: store_index
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 60
+      matrix:
+        slot: ${{ fromJSON(needs.store_index.outputs.snapshot).slots }}
+    env:
+      STORE_SNAPSHOT: ${{ needs.store_index.outputs.snapshot }}
+      DOWNLOAD_SLOT: ${{ matrix.slot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - run: python -m catalog_pipeline.microsoft_store download
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ms-part-${{ matrix.slot }}
+          path: part-${{ matrix.slot }}.gz
+          compression-level: 0
+          overwrite: true
+          retention-days: 2
+          if-no-files-found: error
+  prepare:
+    needs: [store_index, store_files]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      STORE_SNAPSHOT: ${{ needs.store_index.outputs.snapshot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ms-part-*
+          merge-multiple: true
+      - run: python -m catalog_pipeline.microsoft_store prepare
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ms-plan
+          path: store-plan.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+  workers:
+    name: Microsoft Store collector ${{ matrix.worker }}
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 60
+      matrix:
+        worker: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59]
+    env:
+      WORKER_SLOT: ${{ matrix.worker }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - uses: actions/download-artifact@v4
+        with:
+          name: ms-plan
+      - name: Measure assigned Store listings without a host connection
+        run: python -m catalog_pipeline.microsoft_store work 19800
+      - name: Seal sample
+        env:
+          ARTIFACT_KEY: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.microsoft_store seal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ms-sample-${{ matrix.worker }}
+          path: store-${{ matrix.worker }}.enc
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+  measure:
+    needs: workers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - uses: actions/download-artifact@v4
+        with:
+          name: ms-plan
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ms-sample-*
+          merge-multiple: true
+      - name: Verify assignments and measure game metadata and indexes
+        env:
+          ARTIFACT_KEY: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.microsoft_store report
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ms-size
+          path: store-size.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
