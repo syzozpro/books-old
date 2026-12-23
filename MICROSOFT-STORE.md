@@ -33,7 +33,8 @@ python microsoft_base_sync.py --new --apply
 The first base pass assigns the pending inventory across 60 workers with 50 lanes each.
 The deferred pass handles items left unattempted and any newly discovered pending items.
 It skips known HTTP 403 and 410 outcomes. Use the new-items pass after additional discovery
-to collect just the newly pending IDs. Empty assignments do not start a workflow.
+to collect newly pending IDs and recheck unknown outcomes such as timeouts once per pass.
+This pass skips HTTP 403, HTTP 410 and unreturned products. Empty assignments do not start a workflow.
 Omit the apply flag to retain the results in the job directory for inspection.
 
 The host validates the run, assignment identities, receipts and stored record counts.

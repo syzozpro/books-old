@@ -25,7 +25,7 @@ FLOW = '/actions/workflows/catalog-artifact-microsoft-base.yml'
 parser = argparse.ArgumentParser(description=__doc__)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument('--deferred', action='store_true',help='Only unattempted IDs left by the base job')
-mode.add_argument('--new', action='store_true',help='Only new IDs found by subsequent discovery')
+mode.add_argument('--new', action='store_true',help='Collect pending IDs and recheck unknown outcomes once per pass')
 parser.add_argument('--apply',action='store_true',help='Load verified data while the server loop is paused')
 args = parser.parse_args()
 REPAIR = args.deferred
@@ -49,7 +49,10 @@ def setup(gh,key):
                 previous=ROOT/name/'current.json'
                 if previous.exists() and not json.loads(previous.read_text()).get('applied'):
                     raise RuntimeError('Complete and apply outstanding assignments first')
-            ids = [row[0] for row in db.execute("SELECT id FROM candidates WHERE state='pending' ORDER BY id")]
+            # A temporary transport error can leave a valid game classified as unknown.
+            # Take one snapshot per pass. Do not keep retrying unresolved IDs in a loop.
+            ids = [row[0] for row in db.execute(
+                "SELECT id FROM candidates WHERE state IN ('pending','unknown') ORDER BY id")]
         elif REPAIR:
             source=ROOT/'base-job'
             ticket0=json.loads((source/'current.json').read_text())['ticket']
