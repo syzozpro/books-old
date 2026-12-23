@@ -1,0 +1,48 @@
+name: Microsoft Store discovery
+run-name: Microsoft discovery ${{ inputs.ticket }}
+on:
+  workflow_dispatch:
+    inputs:
+      ticket:
+        type: string
+        required: true
+      mode:
+        type: choice
+        options: [sample, discover]
+        default: sample
+permissions:
+  contents: read
+concurrency:
+  group: microsoft-store-discovery
+  cancel-in-progress: false
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - run: python -m unittest test_microsoft_store test_microsoft_discovery
+      - run: npm install --ignore-scripts --no-save --no-package-lock playwright-core@1.55.0
+      - name: Discover and validate public product IDs
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          export CHROME_PATH="$(command -v google-chrome)"
+          python -m catalog_pipeline.microsoft_discovery_job "$MODE"
+      - name: Seal data
+        env:
+          ARTIFACT_KEY: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.microsoft_discovery_job seal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ms-discovery
+          path: ms-discovery.enc
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true

@@ -1,0 +1,151 @@
+"""Bounded batches of public US Microsoft Store products. Missing IDs stay unresolved."""
+import argparse
+from collections import Counter
+import gzip
+import json
+from pathlib import Path
+import re
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+ROOT = 'https://displaycatalog.mp.microsoft.com/v7.0/products?market=US&languages=en-US&bigIds='
+
+
+def https(url):
+    if not isinstance(url,str):
+        return None
+    if url.startswith('//'):
+        url = 'https:'+url
+    return url if url.startswith('https://') else None
+
+
+def convert(product):
+    pid = product['ProductId'].lower()
+    row = dict(id=pid, state='unknown')
+    if product.get('ProductKind') != 'Game':
+        if product.get('ProductKind') in ('Application','Durable','Consumable','Pass'):
+            row['state'] = 'non_game'
+        return row
+    local = next((p for p in product.get('LocalizedProperties',[])
+                  if 'US' in p.get('Markets',[]) and p.get('ProductTitle')),None)
+    if not local:
+        return row
+    market = next((p for p in product.get('MarketProperties',[]) if 'US' in p.get('Markets',[])),{})
+    props = product.get('Properties') or {}
+    usage = next((s for s in market.get('UsageData') or [] if s.get('AggregateTimeSpan')=='AllTime'),{})
+    sku = next((p['Sku'] for p in product.get('DisplaySkuAvailabilities',[])
+                if p.get('Sku',{}).get('SkuId')==product.get('PreferredSkuId')), {})
+    art = {}
+    for image in local.get('Images') or []:
+        uri = https(image.get('Uri'))
+        if uri:
+            art.setdefault(image.get('ImagePurpose'),[]).append(uri)
+    icon = next((art[k][0] for k in ('Logo','BoxArt','Tile','Poster') if art.get(k)),None)
+    trailers = [https(v.get('DASH')) for v in local.get('CMSVideos') or [] if https(v.get('DASH'))]
+    record = dict(productId=pid, url='https://apps.microsoft.com/detail/'+pid,
+                  title=local['ProductTitle'], description=local.get('ProductDescription'),
+                  shortDescription=local.get('ShortDescription'), developerName=local.get('DeveloperName'),
+                  publisherName=local.get('PublisherName'), categories=props.get('Categories'),
+                  categoryId=props.get('Category'), releaseDateUtc=market.get('OriginalReleaseDate'),
+                  ratingCount=usage.get('RatingCount'), averageRating=usage.get('AverageRating'),
+                  iconUrl=icon, screenshots=list(dict.fromkeys(art.get('Screenshot',[]))),
+                  trailers=list(dict.fromkeys(trailers)), isBundle=sku.get('Properties',{}).get('IsBundle'),
+                  language=local.get('Language'))
+    row.update(state='game',record={k:v for k,v in record.items() if v is not None and v!=''})
+    return row
+
+
+def fetch(ids):
+    if not 0 < len(ids) <= 50 or any(not re.fullmatch('[a-z0-9]{12}',x) for x in ids):
+        raise ValueError('Invalid batch')
+    request = Request(ROOT+','.join(ids).upper(),headers={
+        'User-Agent':'SyzozCatalog/1.0 (+https://syzoz.com)','Accept-Encoding':'gzip'})
+    with urlopen(request,timeout=45) as response:
+        if response.status!=200 or not response.url.startswith(ROOT):
+            raise ValueError('Unexpected catalog response')
+        source = gzip.GzipFile(fileobj=response) if response.headers.get('Content-Encoding')=='gzip' else response
+        raw = source.read(32*1024*1024+1)
+        if len(raw)>32*1024*1024:
+            raise ValueError('Response too large')
+        return parse(ids,json.loads(raw)['Products'])
+
+
+def parse(ids,products):
+    rows = {}
+    for product in products:
+        row = convert(product)
+        pid = row['id']
+        if pid not in ids or pid in rows:
+            raise ValueError('Unexpected product in batch')
+        rows[pid] = row
+    return [rows.get(pid,dict(id=pid,state='unreturned')) for pid in ids]
+
+
+def extended_product(pid):
+    from .microsoft_store import DETAIL, parse as parse_page, read
+    if not re.fullmatch('xp[a-z0-9]{12}',pid):
+        raise ValueError('Unexpected extended ID')
+    try:
+        row = parse_page(pid,read(DETAIL + pid + '?hl=en-US&gl=US',5_000_000))
+    except HTTPError as exc:
+        if exc.code not in (404,410):
+            raise
+        return dict(id=pid,state='unreturned')
+    if row['state'] not in ('game','non_game'):
+        return dict(id=pid,state='unknown')
+    return dict(row,id=pid)
+
+
+def collect(directory, sitemap_batches=0, xp_pages=0, plan=None):
+    ids, regular, extended = [], [], []
+    sampled = set(json.loads(plan.read_text())['sample']) if plan else set()
+    with gzip.open(directory/'inventory.jsonl.gz','rt') as source:
+        for row in map(json.loads,source):
+            if len(row['id']) != 12:
+                if xp_pages and row['id'] not in sampled and row['id'].startswith('xp'):
+                    extended.append(row['id'])
+                continue
+            if 'collection' in row['sources'] or 'xbox_pc' in row['sources']:
+                ids.append(row['id'])
+            elif sitemap_batches and row['id'] not in sampled:
+                regular.append(row['id'])
+    output = directory/'discovery/products.jsonl'
+    rows = {}
+    if output.exists():
+        # Descriptions may contain Unicode line separators inside a JSON string.
+        with output.open(encoding='utf8') as lines:
+            for row in map(json.loads, lines):
+                if row['id'] in rows:
+                    raise ValueError('Duplicate saved product')
+                rows[row['id']] = row['state']
+    todo = [pid for pid in ids if pid not in rows]
+    todo.extend([pid for pid in regular if pid not in rows][:50*sitemap_batches])
+    with output.open('a', encoding='utf8') as fp:
+        for start in range(0,len(todo),50):
+            time.sleep(1.5)
+            for row in fetch(todo[start:start+50]):
+                fp.write(json.dumps(row,ensure_ascii=False,separators=(',',':'))+'\n')
+                rows[row['id']] = row['state']
+            fp.flush()
+            if start%500==0:
+                print(len(rows),'processed',flush=True)
+        for pid in [key for key in extended if key not in rows][:xp_pages]:
+            time.sleep(2)
+            row = extended_product(pid)
+            fp.write(json.dumps(row,ensure_ascii=False,separators=(',',':'))+'\n')
+            fp.flush()
+            rows[pid] = row['state']
+    print(dict(Counter(rows.values())))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('directory',type=Path)
+    parser.add_argument('--sitemap-batches',type=int,default=0)
+    parser.add_argument('--xp-pages',type=int,default=0)
+    parser.add_argument('--pilot-plan',type=Path)
+    args = parser.parse_args()
+    if args.sitemap_batches < 0 or args.xp_pages < 0:
+        parser.error('Limits must be nonnegative')
+    collect(args.directory,args.sitemap_batches,args.xp_pages,args.pilot_plan)
