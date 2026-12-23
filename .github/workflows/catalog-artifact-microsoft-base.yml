@@ -1,0 +1,116 @@
+name: Microsoft Store base
+run-name: Microsoft base ${{ inputs.ticket }}
+on:
+  workflow_dispatch:
+    inputs:
+      ticket:
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: microsoft-store-base
+  cancel-in-progress: false
+env:
+  PLAY_REQUEST_PARALLELISM: '50'
+  MS_TICKET: ${{ inputs.ticket }}
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - run: python -m unittest test_microsoft_store test_microsoft_discovery test_microsoft_base
+      - name: Obtain sealed, immutable assignments
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$MS_TICKET" =~ ^[a-f0-9]{24}$ ]]
+          gh release download "ms-input-$MS_TICKET" --pattern pending.enc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ms-input
+          path: pending.enc
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+  workers:
+    name: Microsoft Store base ${{ matrix.worker }}
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 60
+      matrix:
+        worker: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59]
+    env:
+      WORKER_SLOT: ${{ matrix.worker }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.7
+      - uses: actions/download-artifact@v4
+        with:
+          name: ms-input
+      - name: Validate catalog assignment
+        if: ${{ !cancelled() && hashFiles('pending.enc') != '' }}
+        id: open_catalog
+        env:
+          ARTIFACT_KEY: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.microsoft_base open catalog
+      - name: Collect catalog
+        id: work_catalog
+        if: ${{ !cancelled() && steps.open_catalog.outcome == 'success' }}
+        run: python -m catalog_pipeline.microsoft_base collect catalog
+      - name: Seal catalog
+        id: seal_catalog
+        if: ${{ !cancelled() && steps.work_catalog.outcome == 'success' }}
+        env:
+          ARTIFACT_KEY: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.microsoft_base seal catalog
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.seal_catalog.outcome == 'success' }}
+        with:
+          name: ms-catalog-${{ matrix.worker }}
+          path: ms-catalog-${{ matrix.worker }}.enc
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+      - name: Validate pages assignment
+        if: ${{ !cancelled() && hashFiles('pending.enc') != '' }}
+        id: open_pages
+        env:
+          ARTIFACT_KEY: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.microsoft_base open pages
+      - name: Collect pages
+        id: work_pages
+        if: ${{ !cancelled() && steps.open_pages.outcome == 'success' }}
+        run: python -m catalog_pipeline.microsoft_base collect pages
+      - name: Seal pages
+        id: seal_pages
+        if: ${{ !cancelled() && steps.work_pages.outcome == 'success' }}
+        env:
+          ARTIFACT_KEY: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.microsoft_base seal pages
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.seal_pages.outcome == 'success' }}
+        with:
+          name: ms-pages-${{ matrix.worker }}
+          path: ms-pages-${{ matrix.worker }}.enc
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
