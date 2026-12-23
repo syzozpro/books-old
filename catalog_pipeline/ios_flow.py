@@ -105,7 +105,7 @@ def prepare():
     count = len(seeds)
     if mode != 'discovery' and count > MAX_IDS:
         raise ValueError('Split large assignments into smaller runs')
-    slots = 0 if mode == 'discovery' else min(SLOTS, (count + LANES - 1) // LANES)
+    slots = 0 if mode == 'discovery' else (SLOTS if count >= SLOTS else (count + LANES - 1) // LANES)
     with envelope('plan.enc', 'plan') as dest:
         for n, (app, country) in enumerate(seeds.items()):
             validate(app, country)

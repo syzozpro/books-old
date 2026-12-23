@@ -82,6 +82,13 @@ class Flow(unittest.TestCase):
         for slot in range(60):
             self.assertEqual(50, sum(row['slot'] == slot for row in rows))
 
+    def test_uneven_seed_sized_batch(self):
+        self.assignment((n, 'us') for n in range(1, 2922))
+        self.assertEqual(list(range(60)), self.outputs()['slots'])
+        rows=self.read('plan')
+        self.assertEqual(2921, len({r['id'] for r in rows}))
+        self.assertEqual({48,49},{sum(r['slot']==s for r in rows) for s in range(60)})
+
     def test_duplicates_rejected(self):
         with self.assertRaises(ValueError):
             self.assignment([(123, 'us'), (123, 'cn')])
