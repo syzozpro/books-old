@@ -135,22 +135,39 @@ def parse(pid, raw):
     return {'state': 'game', 'record': record}
 
 
-def envelope(slot, decrypt=False):
+def envelope(slot, decrypt=False, source_run=None):
     plain, encrypted = f'store-{slot}.gz', f'store-{slot}.enc'
     src, dst = (encrypted, plain) if decrypt else (plain, encrypted)
-    context = 'microsoft-size/{}/{}/{}'.format(os.environ['GITHUB_RUN_ID'],
+    context = 'microsoft-size/{}/{}/{}'.format(source_run or os.environ['GITHUB_RUN_ID'],
                  hashlib.sha256(PLAN.read_bytes()).hexdigest(), slot)
     transform(src, dst, os.environ['ARTIFACT_KEY'], context, decrypt=decrypt)
 
 
+def restored_rows(slot, assigned):
+    if not os.getenv('PREVIOUS_RUN'):
+        return [None] * len(assigned)
+    with gzip.open(f'store-{slot}.gz', 'rt') as source:
+        rows = []
+        for pid, line in zip(assigned, source, strict=True):
+            row = json.loads(line)
+            if row['id'] != pid:
+                raise ValueError('Incorrect assignment in previous run')
+            rows.append(None if row['state'] == 'deferred' else row)
+        return rows
+
+
 def work(slot, seconds):
     assigned = json.loads(PLAN.read_text())['sample'][slot::WORKERS]
-    if not 0 <= slot < WORKERS or len(assigned) != LANES:
+    if (not 0 <= slot < WORKERS or len(assigned) != LANES
+            or not all(PRODUCT.fullmatch(pid) for pid in assigned)):
         raise ValueError('Invalid sample assignment')
     stop = threading.Event()
-    rows = [None] * LANES
+    rows = restored_rows(slot, assigned)
+    print(wire({'reused': len(rows) - rows.count(None), 'pending': rows.count(None)}))
 
     def lane(n, _rpc, _play_fetch, deadline):
+        if rows[n] is not None:
+            return {'discovery_pages': 0, 'phases': ['restored']}
         pid = assigned[n]
         # Stagger page requests for the pilot. A block stops pending requests in this job.
         if stop.wait(n + slot / WORKERS) or time.monotonic() >= deadline:
@@ -182,8 +199,11 @@ def storage(records):
           CREATE TABLE games(id INTEGER PRIMARY KEY, product TEXT UNIQUE, body BLOB);
           CREATE TABLE facets(id INTEGER PRIMARY KEY, developer TEXT, category TEXT,
                               released TEXT, rating REAL, ratings INTEGER);
-          CREATE VIRTUAL TABLE search USING fts5(title,developer,categories,description,
-                                                content='',detail=column);
+          CREATE VIRTUAL TABLE search USING fts5(package,title,developer,
+                                                content='',tokenize='trigram',detail=none);
+          CREATE VIRTUAL TABLE similar USING fts5(package,title,developer,
+                                                 content='',tokenize='trigram');
+          CREATE VIRTUAL TABLE descriptions USING fts5(t,content='',tokenize='unicode61 remove_diacritics 0');
         """)
         lines = []
         for i, game in enumerate(records, 1):
@@ -194,19 +214,23 @@ def storage(records):
             db.execute('INSERT INTO facets VALUES(?,?,?,?,?,?)', (i, developer,
                 game.get('categoryId'), game.get('releaseDateUtc'),
                 game.get('averageRating'), game.get('ratingCount')))
-            db.execute('INSERT INTO search(rowid,title,developer,categories,description) VALUES(?,?,?,?,?)',
-                       (i, game['title'], developer, ' '.join(game.get('categories', [])),
-                        game.get('description')))
+            for table in ('search', 'similar'):
+                db.execute(f'INSERT INTO {table}(rowid,package,title,developer) VALUES(?,?,?,?)',
+                           (i, 'ms:' + game['productId'], game['title'], developer))
+            db.execute('INSERT INTO descriptions(rowid,t) VALUES(?,?)', (i, game.get('description')))
         for key in ('developer', 'category', 'released', 'ratings', 'rating'):
             db.execute(f'CREATE INDEX by_{key} ON facets({key})')
-        db.execute("INSERT INTO search(search) VALUES('optimize')")
+        for table in ('search', 'similar', 'descriptions'):
+            db.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
         db.commit()
         db.execute('VACUUM')
         tables = dict(db.execute('SELECT name,sum(pgsize) FROM dbstat GROUP BY name'))
         raw = b'\n'.join(lines)
+        indexes = {t+'_bytes': sum(v for k,v in tables.items() if k.startswith(t+'_'))
+                   for t in ('search', 'similar', 'descriptions')}
         return dict(json_bytes=len(raw), gzip_bytes=len(gzip.compress(raw)),
-                    record_pages=tables['games'], fts_bytes=sum(v for k,v in tables.items()
-                    if k.startswith('search_')), indexed_bytes=sum(tables.values()))
+                    record_pages=tables['games'], fts_bytes=sum(indexes.values()),
+                    indexed_bytes=sum(tables.values()), **indexes)
     finally:
         db.close()
 
@@ -255,5 +279,7 @@ if __name__ == '__main__':
         work(int(os.environ['WORKER_SLOT']), int(sys.argv[2]))
     elif sys.argv[1] == 'seal':
         envelope(int(os.environ['WORKER_SLOT']))
+    elif sys.argv[1] == 'restore':
+        envelope(int(os.environ['WORKER_SLOT']), decrypt=True, source_run=os.environ['PREVIOUS_RUN'])
     else:
         {'index': index, 'download': download, 'prepare': prepare, 'report': report}[sys.argv[1]]()

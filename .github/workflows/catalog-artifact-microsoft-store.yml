@@ -2,6 +2,11 @@ name: Microsoft Store catalog size
 run-name: Microsoft Store catalog · size pilot
 on:
   workflow_dispatch:
+    inputs:
+      previous_run:
+        description: Optional Store pilot run ID. Reuse results and check only never-requested IDs.
+        type: string
+        required: false
 permissions:
   contents: read
   actions: read
@@ -10,8 +15,10 @@ concurrency:
   cancel-in-progress: false
 env:
   PLAY_REQUEST_PARALLELISM: '50'
+  PREVIOUS_RUN: ${{ inputs.previous_run }}
 jobs:
   store_index:
+    if: inputs.previous_run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -58,6 +65,7 @@ jobs:
           retention-days: 2
           if-no-files-found: error
   prepare:
+    if: ${{ !cancelled() && (inputs.previous_run != '' || (needs.store_index.result == 'success' && needs.store_files.result == 'success')) }}
     needs: [store_index, store_files]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -72,10 +80,20 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install cryptography==46.0.7
       - uses: actions/download-artifact@v4
+        if: inputs.previous_run == ''
         with:
           pattern: ms-part-*
           merge-multiple: true
-      - run: python -m catalog_pipeline.microsoft_store prepare
+      - if: inputs.previous_run == ''
+        run: python -m catalog_pipeline.microsoft_store prepare
+      - if: inputs.previous_run != ''
+        run: python -m unittest test_microsoft_store
+      - uses: actions/download-artifact@v4
+        if: inputs.previous_run != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.previous_run }}
+          name: ms-plan
       - uses: actions/upload-artifact@v4
         with:
           name: ms-plan
@@ -84,6 +102,7 @@ jobs:
           retention-days: 14
           overwrite: true
   workers:
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     name: Microsoft Store collector ${{ matrix.worker }}
     needs: prepare
     runs-on: ubuntu-24.04
@@ -106,6 +125,17 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: ms-plan
+      - uses: actions/download-artifact@v4
+        if: inputs.previous_run != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.previous_run }}
+          name: ms-sample-${{ matrix.worker }}
+      - name: Verify prior sample for this worker
+        if: inputs.previous_run != ''
+        env:
+          ARTIFACT_KEY: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m catalog_pipeline.microsoft_store restore
       - name: Measure assigned Store listings without a host connection
         run: python -m catalog_pipeline.microsoft_store work 19800
       - name: Seal sample
@@ -120,6 +150,7 @@ jobs:
           retention-days: 14
           overwrite: true
   measure:
+    if: ${{ !cancelled() && needs.workers.result == 'success' }}
     needs: workers
     runs-on: ubuntu-24.04
     timeout-minutes: 30

@@ -1,4 +1,6 @@
 import json
+import gzip
+import io
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,6 +11,13 @@ from catalog_pipeline import microsoft_store as ms
 
 
 class StoreTest(unittest.TestCase):
+    def test_resume_never_retries_denied_pages(self):
+        saved = [{'id': 'a', 'state': 'http_403'}, {'id': 'b', 'state': 'deferred'},
+                 {'id': 'c', 'state': 'game'}]
+        stream = ''.join(json.dumps(row)+'\n' for row in saved)
+        with patch.dict(os.environ, PREVIOUS_RUN='42'), patch.object(gzip, 'open', return_value=io.StringIO(stream)):
+            self.assertEqual(ms.restored_rows(0, ['a','b','c']), [saved[0], None, saved[2]])
+
     def test_worker_settings(self):
         workflows = Path('.github/workflows')
         play, store = [(workflows / f'catalog-artifact-{p}.yml').read_text()
