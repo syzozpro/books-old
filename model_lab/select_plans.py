@@ -50,7 +50,7 @@ def select(root,out,run,variants):
     # A direct last-day peer ranking remains available if the learned signal fails the replay.
     beats=all(row['model']>max(row['pace'],row['recent_peer']) for row in report['test'])
     report['passed']=beats
-    x=p['live_x'];topics=p['live_topic'];ids=p['live_ids']
+    x=p['live_x'];topics=p['live_topic']
     start=time.perf_counter()
     z=predict(winner,x)
     report['prediction_ms']=round((time.perf_counter()-start)*1000,2)
@@ -61,8 +61,8 @@ def select(root,out,run,variants):
     with db:
         db.execute('BEGIN')
         db.execute('DROP TABLE IF EXISTS plan')
-        db.execute('CREATE TABLE plan(topic INTEGER,metric TEXT,days INTEGER,score REAL,peer REAL,ids TEXT,PRIMARY KEY(topic,metric,days)) WITHOUT ROWID')
-        db.executemany('INSERT INTO plan VALUES(?,?,?,?,?,?)',((int(t),fields[int(np.argmax(v[:3]))],int(v[3]),float(sc),float(v[fields.index('peer')]),','.join(str(i) for i in gl if i>0)) for t,v,sc,gl in zip(topics,x,z,ids)))
+        db.execute('CREATE TABLE plan(topic INTEGER,metric TEXT,days INTEGER,score REAL,peer REAL,breadth INTEGER,PRIMARY KEY(topic,metric,days)) WITHOUT ROWID')
+        db.executemany('INSERT INTO plan VALUES(?,?,?,?,?,?)',((int(t),fields[int(np.argmax(v[:3]))],int(v[3]),float(sc),float(v[fields.index('peer')]),int(v[fields.index('studios')])) for t,v,sc in zip(topics,x,z)))
         db.execute('CREATE INDEX ranked ON plan(score DESC)')
         db.execute('CREATE INDEX past_ranked ON plan(peer DESC)')
     print(db.execute('SELECT label,metric,days,round(score,3) FROM plan p JOIN topic t ON p.topic=t.id ORDER BY score DESC LIMIT 15').fetchall())

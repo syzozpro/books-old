@@ -43,6 +43,9 @@ def batches(root,task,db,pick,key,markets):
         studio,row,topic=[np.ascontiguousarray(f[s],np.int32) for s in ('owner','row','topic')]
     if not (row.shape==topic.shape and row.min()>=0 and row.max()<len(ids) and topic.min()>=0 and len(studio)==len(h)==len(ids)):raise ValueError('Invalid links')
     nt=int(topic.max()+1)
+    predicates=list(db.execute('SELECT kind,label FROM topic ORDER BY id'))
+    structure=np.array([(kind=='pair',kind=='title',len(label.split()) if kind=='title' else 0)
+                        for kind,label in predicates],dtype='f')
     sign=-1 if task=='wishlist' else 1
     active=np.zeros(int(ids.max())+1,bool)
     for g, in db.execute('SELECT id FROM game WHERE available=1 AND id<=?',(int(ids.max()),)):active[g]=True
@@ -126,6 +129,9 @@ def batches(root,task,db,pick,key,markets):
                     breadth[where]=rate[groups[where]]
                 stats[source+'_pool']=size
                 stats[source+'_breadth']=breadth
+            stats.update(intersection=structure[groups,0],title_filter=structure[groups,1],
+                         phrase_words=structure[groups,2],market_share=members[groups]/ok.sum(),
+                         winner_share=mask.sum(1)/count[groups])
             x=np.column_stack(list(stats.values())).astype('f')
             current=np.where(mask,ids[safe],-1)
             if t==last:
