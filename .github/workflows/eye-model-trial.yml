@@ -1,4 +1,4 @@
-name: Automatic Board discovery
+name: Time-aware Board discovery
 on:
   push:
     branches: [experiment/eye-prediction-166]
@@ -21,7 +21,8 @@ jobs:
       max-parallel: 60
       matrix:
         target: [plans0, plans1, plans2, plans3, plans4]
-        variant: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        # Freeze the selected family. Only the measured time features change.
+        variant: [8]
     env:
       TARGET: ${{ matrix.target }}
       VARIANT: ${{ matrix.variant }}
@@ -43,13 +44,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for attempt in 1 2 3; do
-            gh release download board-plans-166-r6yy --pattern "$TARGET.bin" --clobber && exit 0
+            gh release download board-clock-166-r6yy --pattern "$TARGET.bin" --clobber && exit 0
             sleep $((attempt * 4))
           done
           exit 1
       - name: Train, validate and test portable scorer
         env:
-          TRIAL_KEY: ${{ secrets.BOARD_PLANS_166_R6YY }}
+          TRIAL_KEY: ${{ secrets.BOARD_CLOCK_166_R6YY }}
         run: python model_lab/discovery.py "$TARGET" "$VARIANT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
