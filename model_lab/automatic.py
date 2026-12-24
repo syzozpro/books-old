@@ -70,6 +70,9 @@ def choose(db,seeds,limit,field):
         yield from deferred
     for r in order():
         attrs=fields(r)
+        if seeds and r['kind']=='tag' and r['label'].startswith('game_') and owners[r['topic']]<=covered:
+            # A store-wide genre is a fallback for an otherwise uncovered seed.
+            continue
         if any((attrs<=old or old<=attrs) and r['metric']==m for old,m in used) and not (owners[r['topic']]-covered):continue
         if seeds and r['kind']=='title' and not attrs.intersection(support):
             # Require corroboration for a solitary word when a taxonomy match exists.
@@ -102,7 +105,11 @@ def graph(choices,seeds,limit,stamp):
             add(src,'wishlists',100,y,dict(order='primary'))
         else:
             platform,order={'installs':('mobile','installs_desc'),'reviews':('windows','rating_count_desc')}[metric]
-            add(src,'catalog',100,y,dict(platform=platform,order=order,availability='live',category='game'))
+            options=dict(platform=platform,order=order,availability='live',category='game')
+            # Use the indexed catalog search before checking the title column.
+            if r['kind']=='title' and len(r['label'].encode())<=200:
+                options['q']=r['label']
+            add(src,'catalog',100,y,options)
         prev=src
         for j,term in enumerate(filter(None,(r['label'],r['second']))):
             n=key+'_match'+str(j)
