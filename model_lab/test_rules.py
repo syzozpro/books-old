@@ -11,7 +11,7 @@ class LiveTest(unittest.TestCase):
         for kind,metric,label,second in cases:
             with self.subTest(metric=metric):
                 rule=dict(label=label,second=second,kind=kind,support=400,metric=metric,days=3)
-                body=graph([rule],[],25,'')['graph']
+                body=graph([rule],[],None,([(0,[('momentum',metric,3,1)])],'balanced',[]))['graph']
                 frozen=json.dumps(body)
                 self.assertFalse(any(n['type']=='custom' or 'ports' in n['options'] for n in body['nodes']))
                 prefix=[]

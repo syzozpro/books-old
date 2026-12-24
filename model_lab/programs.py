@@ -54,7 +54,7 @@ def describe(record):
     return (peer if isfinite(peer) else .5,float(isfinite(peer)),log1p(h[-1]),scale(a),
         scale(b),scale(a-b),a>0,b>0,sum(x>=0 for x in h),scale(a/(1+h[-1])))
 
-def proposals(sources,records,budget,required=(),owners=None,seed=0):
+def proposals(sources,records,budget,required=(),owners=None,seed=0,aliases=None):
     rng=Random(seed)
     @lru_cache(None)
     def measure(key,op,d,m):
@@ -66,7 +66,7 @@ def proposals(sources,records,budget,required=(),owners=None,seed=0):
     def weights(n):
         w=list(map(discount,range(n)))
         return w,sum(w)
-    def transform(items,metric):
+    def transform(items,metric,variants=None):
         ops=[]
         if not items:return items,ops
         if metric:
@@ -94,6 +94,7 @@ def proposals(sources,records,budget,required=(),owners=None,seed=0):
         order=['unique','limit'];rng.shuffle(order)
         for op in order:
             if len(items)<2 or not rng.getrandbits(1):continue
+            if variants is not None:variants.append((items,ops.copy()))
             if op=='unique':
                 seen=set()
                 out=[k for k in items if records[k][0] not in seen and not seen.add(records[k][0])]
@@ -115,11 +116,11 @@ def proposals(sources,records,budget,required=(),owners=None,seed=0):
         metrics={records[sources[k][0]][3] for k in idx}
         mode=rng.choice(['balanced','priority']) if len(idx)>1 else 'balanced'
         if len(idx)==2 and len(metrics)==1 and rng.randrange(3)==0:mode='intersection'
-        parts=[];lists=[]
+        parts=[];lists=[];variants=[] if aliases is not None else None
         global_rank=len(idx)>1 and len(metrics)==1 and rng.getrandbits(1)
         for i in idx:
             items=sources[i]
-            items,ops=(items,[]) if global_rank or j<len(sources) else transform(items,records[items[0]][3])
+            items,ops=(items,[]) if global_rank or j<len(sources) else transform(items,records[items[0]][3],variants if len(idx)==1 else None)
             if not items:break
             parts.append((i,ops));lists.append(items)
         if len(lists)!=len(idx):continue
@@ -129,27 +130,39 @@ def proposals(sources,records,budget,required=(),owners=None,seed=0):
             if not out:continue
         else:
             seq=chain.from_iterable(zip_longest(*lists)) if mode=='balanced' else chain.from_iterable(lists)
-            out=list(dict.fromkeys(k for k in seq if k is not None))
+            if aliases and {'wishlist','reviews'}<=metrics:
+                combined={}
+                for k in seq:
+                    if k is not None:combined.setdefault(aliases.get(k,k),k)
+                out=list(combined.values())
+            else:out=list(dict.fromkeys(k for k in seq if k is not None))
         post=[]
         if len(idx)>1 and (global_rank or rng.getrandbits(1)):
-            out,post=transform(out,next(iter(metrics)) if global_rank else None)
+            out,post=transform(out,next(iter(metrics)) if global_rank else None,variants)
         if not out:continue
-        plan=(parts,mode,post)
-        sig=repr(plan)
-        if sig in done:continue
-        done.add(sig)
-        ops=[o for _,os in parts for o in os]+post
-        kinds=[o[0] for o in ops]
-        days=[o[2] for o in ops if o[0] in RANKS]
-        total=sum(len(sources[i]) for i in idx)
-        n=len(out)
-        f=[sum(records[sources[i][0]][3]==m for i in idx)/len(idx) for m in METRICS]
-        f.extend([len(idx),mode=='priority',mode=='intersection',len(post),sum(days)/max(1,len(days)),
-            max(days,default=0),max((o[3] for o in ops if o[0]=='breakout'),default=0),
-            len(ops),n/total,log1p(total),log1p(n),len({records[k][0] for k in out})/n,
-            len(set(chain.from_iterable(lists)))/total])
-        f.extend(kinds.count(k) for k in OPS)
-        w,mass=weights(n)
-        for vals in zip(*map(info,out)):
-            f.extend([sum(vals)/n,vals[0],sum(x*y for x,y in zip(vals,w))/mass,max(vals)-min(vals)])
-        yield plan,out,f
+        # At inference compare final refinements to their actual uncut predecessors.
+        candidates=[(parts,post,out,lists)]
+        for raw,ops in variants or ():
+            if not raw:continue
+            if len(idx)==1:candidates.append(([(idx[0],ops)],[],raw,[raw]))
+            else:candidates.append((parts,ops,raw,lists))
+        for parts,post,out,lists in candidates:
+            plan=(parts,mode,post)
+            sig=repr(plan)
+            if sig in done:continue
+            done.add(sig)
+            ops=[o for _,os in parts for o in os]+post
+            kinds=[o[0] for o in ops]
+            days=[o[2] for o in ops if o[0] in RANKS]
+            total=sum(len(sources[i]) for i in idx)
+            n=len(out)
+            f=[sum(records[sources[i][0]][3]==m for i in idx)/len(idx) for m in METRICS]
+            f.extend([len(idx),mode=='priority',mode=='intersection',len(post),sum(days)/max(1,len(days)),
+                max(days,default=0),max((o[3] for o in ops if o[0]=='breakout'),default=0),
+                len(ops),n/total,log1p(total),log1p(n),len({records[k][0] for k in out})/n,
+                len(set(chain.from_iterable(lists)))/total])
+            f.extend(kinds.count(k) for k in OPS)
+            w,mass=weights(n)
+            for vals in zip(*map(info,out)):
+                f.extend([sum(vals)/n,vals[0],sum(x*y for x,y in zip(vals,w))/mass,max(vals)-min(vals)])
+            yield plan,out,f

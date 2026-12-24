@@ -20,13 +20,24 @@ def reference(db,raw):
     if not game:raise ValueError('Unknown saved game. Check the package or store ID.')
     return game
 
-def choose(db,seeds,limit,field):
-    """Rank executable predicates, never games. References influence relevance only."""
+def exclusions(db,r):
+    """Find short exclusions that exactly reproduce the saved title membership."""
+    term=r['label']
+    token=re.compile(r'[^\W_]'+re.escape(term)+r'|'+re.escape(term)+r'[^\W_]')
+    want=[];reject=[]
+    for title,topics in db.execute('SELECT title,topics FROM game WHERE available AND instr(lower(title),?)',(term,)):
+        (want if r['topic'] in json.loads(topics) else reject).append(title.casefold())
+    parts={w for t in reject for w in token.findall(t)}
+    parts={w for w in parts if not any(w in t for t in want)}
+    if not parts or any(not any(w in t for w in parts) for t in reject):return []
+    return sorted(parts)
+
+def choose(db,seeds,field,width):
+    """Retrieve high-scoring rules. Width bounds the search, never the Board result."""
     import math
+    from programs import METRICS
     if field not in ('score','peer'):raise ValueError('Invalid model status')
     owners=defaultdict(set)
-    words=defaultdict(set)
-    support={}
     for i,s in enumerate(seeds):
         for k in json.loads(s['topics']):owners[k].add(i)
     sql="""SELECT p.*,t.label,t.kind,t.second,t.support,w.observed FROM plan p
@@ -35,67 +46,75 @@ def choose(db,seeds,limit,field):
         db.execute('CREATE TEMP TABLE requested(id INTEGER PRIMARY KEY)')
         db.executemany('INSERT INTO requested VALUES(?)',((k,) for k in owners))
         sql+=' JOIN requested q ON p.topic=q.id '
-        for label,kind,count,key in db.execute('SELECT label,kind,support,t.id FROM topic t JOIN requested q USING(id)'):
-            if kind=='title':words[label].update(owners[key])
-            elif kind=='tag':support[label]=count
-    else:
-        sql+=' JOIN discovery d USING(topic,metric,days) WHERE d.method=? ORDER BY d.position'
-    if seeds:sql+=' WHERE w.observed>0.5 AND p.'+field+'>0.5 ORDER BY p.'+field+' DESC,p.topic,p.metric,p.days'
-    def fields(r):
-        return {r['label'],r['second']}-{''}
-    def objective(r):
-        # Inverse frequency downweights ubiquitous attributes. A title term backed
-        # by an actual tag is stronger evidence than the same word on its own.
-        attrs=fields(r)
-        ids=owners[r['topic']]
-        agreement=sum(len(words[a]&ids) for a in attrs if a in support)
-        info=sum(math.log1p(population/support[a]) for a in attrs if a in support)
-        if not info:info=math.log1p(population/r['support'])
-        return (r[field]-.5)*info*(len(ids)+agreement)
-    ranked=db.execute(sql,() if seeds else (field,))
+    # Skip oversized historical queries before generation instead of truncating a live stream.
+    sql+=" WHERE (p.metric='wishlist' OR t.support<=5000) AND w.observed IS NOT NULL "
+    fallback=sql
+    sql+=' AND NOT EXISTS (SELECT 1 FROM replay.collisions c WHERE c.topic=p.topic AND c.metric=p.metric) '
+    sql+=' ORDER BY p.'+field+' DESC,p.topic,p.metric,p.days'
+    ranked=db.execute(sql)
     if seeds:
         population=db.execute('SELECT COUNT(*) FROM game').fetchone()[0]
+        def objective(r):
+            return r[field]*math.log1p(population/r['support'])*len(owners[r['topic']])
         ranked=sorted(ranked,key=objective,reverse=True)
-    used=[];chosen=[];covered=set();capacity=0
-    def order():
-        deferred=[]
-        for r in ranked:
-            if len(covered)<len(seeds) and not (owners[r['topic']]-covered):
-                deferred.append(r)
-                continue
-            yield r
-            if len(covered)==len(seeds) and deferred:
-                yield from deferred
-                deferred.clear()
-        yield from deferred
-    for r in order():
-        attrs=fields(r)
-        if seeds and r['kind']=='tag' and r['label'].startswith('game_') and owners[r['topic']]<=covered:
-            # A store-wide genre is a fallback for an otherwise uncovered seed.
-            continue
-        if any((attrs<=old or old<=attrs) and r['metric']==m for old,m in used) and not (owners[r['topic']]-covered):continue
-        if seeds and r['kind']=='title' and not attrs.intersection(support):
-            # Require corroboration for a solitary word when a taxonomy match exists.
-            if len(r['label'].split())==1 and owners[r['topic']]<=covered and support:continue
-        chosen.append(dict(r))
-        used.append((attrs,r['metric']));covered.update(owners[r['topic']])
-        capacity+=r['breadth']
-        if (capacity>=limit and len(covered)==len(seeds)) or len(chosen)>=min(limit,10):break
+    chosen=[];seen=set();covered=set();counts=defaultdict(int)
+    for r in ranked:
+        key=(r['topic'],r['metric'])
+        if key in seen:continue
+        if counts[r['metric']]>=width and not owners[r['topic']]-covered:continue
+        chosen.append(dict(r));seen.add(key)
+        counts[r['metric']]+=1
+        covered.update(owners[r['topic']])
+        if all(counts[m]>=width for m in METRICS) and len(covered)==len(seeds):break
+    if len(covered)<len(seeds):
+        for r in sorted(db.execute(fallback+" AND t.kind='title'"),key=objective,reverse=True):
+            if not owners[r['topic']]-covered or r['topic'] in seen:continue
+            seen.add(r['topic'])
+            terms=exclusions(db,r)
+            if not terms:continue
+            chosen.append(dict(r,exclude=terms))
+            covered.update(owners[r['topic']])
+            if len(covered)==len(seeds):break
     if not chosen:raise ValueError('No supported trends for that selection. Try a different group.')
-    for i,s in enumerate(seeds):
-        if i not in covered:print('No eligible rule in the shortlist for '+s['title'],file=sys.stderr)
     return chosen
 
-def graph(choices,seeds,limit,stamp):
-    """Compile only editable native Board sources, filters and runtime calculations."""
+def graph(choices,seeds,limit,plan):
     nodes=[];edges=[];groups=[]
+    parts,mode,post=plan
     def add(n,t,x,y,o,*links):
         nodes.append(dict(id=n,type=t,x=x,y=y,options=o))
-        for link in links:edges.append([link[0],n,*link[1:]])
+        def builtin(k):return next(a['type'] for a in nodes if a['id']==k) in (
+            'momentum','acceleration','breakout','unique','intersection','difference','compare','branch','sort_games')
+        for link in links:
+            src=link[0]
+            if len(link)>1:edges.append([src,n,*link[1:]])
+            elif builtin(n) or builtin(src):
+                port='true' if src.endswith('_keep') else 'games'
+                edges.append([src,n,port if builtin(src) else '','games' if builtin(n) else ''])
+            else:edges.append([src,n])
     def builtin(n,t,x,y,settings,*links):
         add(n,t,x,y,dict(values={k:json.dumps(v) for k,v in settings.items()}),*links)
+    def chain(prev,ops,x,y):
+        for op,*args in ops:
+            n='v'+str(len(nodes))
+            if op=='positive':
+                builtin(n,'compare',x,y+150,dict(operator='>',b=0),(prev,'value','a'))
+                x+=380
+                builtin(n+'_keep','branch',x,y,{},(prev,'games','games'),(n,'result','condition'))
+                n+='_keep'
+            elif op=='limit':add(n,'limit',x,y,dict(count=args[0]),(prev,))
+            else:
+                if op=='unique':opts=dict(field='developer')
+                elif op=='sort_games':opts=dict(field=args[0],direction=args[1])
+                else:
+                    opts=dict(metric=args[0],days=args[1])
+                    if op=='breakout':opts['multiple']=args[2]
+                builtin(n,op,x,y,opts,(prev,))
+            prev=n;x+=410
+        return prev,x
     outputs=[]
-    for i,r in enumerate(choices):
+    for i,(ridx,ops) in enumerate(parts):
+        r=choices[ridx]
         y=120+i*480
         key='p'+str(i)
         start=len(nodes)
@@ -118,39 +137,48 @@ def graph(choices,seeds,limit,stamp):
             else:
                 add(n,'category',420+j*310,y,dict(value=term),(prev,))
             prev=n
-        # Keep large history reads bounded after both filters. This cap never
-        # limits which IDs may enter the source, and is visible on the canvas.
-        if metric!='wishlist' and r['support']>5000:
-            add(key+'_bound','limit',1040,y,dict(count=5000),(prev,))
-            prev=key+'_bound'
-        x=1440 if prev.endswith('_bound') else (1140 if r['second'] else 835)
-        pace,pos,keep,one,top=[key+'_'+a for a in ('pace','positive','keep','studio','top')]
-        builtin(pace,'momentum',x,y,dict(metric=metric,days=r['days']),(prev,'','games'))
-        builtin(pos,'compare',x+365,y+155,dict(operator='>',b=0),(pace,'value','a'))
-        builtin(keep,'branch',x+690,y,{},(pace,'games','games'),(pos,'result','condition'))
-        builtin(one,'unique',x+1060,y,dict(field='developer'),(keep,'true','games'))
-        add(top,'limit',x+1380,y,dict(count=min(limit,10)),(one,'games',''))
-        outputs.append((top,))
+        x=1150 if r['second'] else 830
+        terms=r.get('exclude',[])
+        for a in range(0,len(terms),20):
+            bad=key+'_omit'+str(a)
+            add(bad,'keywords',x,y+160,dict(terms=terms[a:a+20],match='any',field='title'),(prev,))
+            builtin(bad+'_diff','difference',x+340,y,{},(prev,'games' if a else '','a'),(bad,'','b'))
+            prev=bad+'_diff';x+=735
+        prev,_=chain(prev,ops,x,y)
+        outputs.append((prev,))
         name=' + '.join(filter(None,[r['label'],r['second']]))[:54]
-        groups.append(dict(id=key,name=f"{name} · {metric} · {r['days']}d",
+        groups.append(dict(id=key,name=f"{name} · {metric}",
             color={'wishlist':'#ad94ff','reviews':'#73b6ef','installs':'#53c9b2'}[metric],
             members=[n['id'] for n in nodes[start:]]))
-    y=120+240*(len(choices)-1)
-    x=max(n['x'] for n in nodes)+375
-    if len(outputs)>1:
-        add('combine','merge',x,y,dict(mode='balanced',view='groups'),*outputs)
-        outputs=[('combine',)]
-        x+=315
-    add('take','limit',x,y,dict(count=limit),*outputs)
-    add('out','output',x+315,y,dict(mode='priority',view='games'),('take',))
+    y=120+240*(len(parts)-1)
+    x=max(n['x'] for n in nodes)+430
+    if mode=='intersection':
+        def wire(port,pin):
+            src=port[0];typ=next(n['type'] for n in nodes if n['id']==src)
+            return (src,'true' if typ=='branch' else '' if typ in ('category','keywords','limit') else 'games',pin)
+        builtin('both','intersection',x,y,{},wire(outputs[0],'a'),wire(outputs[1],'b'))
+        outputs=[('both',)];x+=410;mode='balanced'
+    if post or limit is not None:
+        if len(outputs)>1:
+            add('combine','merge',x,y,dict(mode=mode,view='groups'),*outputs)
+            outputs=[('combine',)];x+=370
+        prev,x=chain(outputs[0][0],post,x,y)
+        if limit is not None:
+            add('requested','limit',x,y,dict(count=limit),(prev,))
+            prev='requested';x+=350
+        outputs=[(prev,)]
+    add('out','output',x,y,dict(mode=mode,view='games'),*outputs)
     name='Live discovery · '+(seeds[0]['title'] if len(seeds)==1 else str(len(seeds))+' games' if seeds else 'Automatic')
     return dict(format='the-eye-flow',version=1,name=name[:80],graph=dict(version=3,nodes=nodes,edges=edges,groups=groups))
 
-def create(raw,folder,limit,preview=False):
-    if not 1<=limit<=40:raise ValueError('Select 1–40 games.')
+def create(raw,folder,limit=None,preview=False,budget=320):
+    from search import solve
+    if limit is not None and not 1<=limit<=10000000:raise ValueError('Invalid Take first count.')
+    if budget<1:raise ValueError('Search budget must be positive.')
     meta=json.loads((HOME/'evaluation.json').read_text())
     db=sqlite3.connect((HOME/'discovery.db').as_uri()+'?mode=ro',uri=True)
     db.row_factory=sqlite3.Row
+    db.execute('ATTACH ? AS replay',((HOME/'replay.db').as_uri()+'?mode=ro',))
     try:
         byid={}
         for item in raw:
@@ -166,9 +194,11 @@ def create(raw,folder,limit,preview=False):
             else:timing=f'catalog date {abs(delta)} days ago' if delta is not None and delta<=0 else 'date needs verification'
             print(f"{seed['title']} · {timing} as of {meta['snapshot']}",file=sys.stderr)
         field='score' if meta['passed'] or preview else 'peer'
-        choices=choose(db,seeds,limit,field)
+        choices=choose(db,seeds,field,4)
     finally:db.close()
-    flow=graph(choices,seeds,limit,meta['snapshot'])
+    choices,plan,tested=solve(HOME,choices,seeds,budget)
+    flow=graph(choices,seeds,limit,plan)
+    print(f'Evaluated {tested} candidate graphs.',file=sys.stderr)
     name='Auto-Trends' if not seeds else 'Discovery-'+hashlib.sha256(','.join(s['package'] for s in seeds).encode()).hexdigest()[:10]
     folder.mkdir(parents=True,exist_ok=True)
     file=folder/(name+'.json')
@@ -182,9 +212,10 @@ def create(raw,folder,limit,preview=False):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('seeds',nargs='*',help='Optional Steam IDs, saved packages or store links')
-    parser.add_argument('--limit',type=int,default=25)
+    parser.add_argument('--limit',type=int,help='Optional explicit final cap')
+    parser.add_argument('--budget',type=int,default=320,help='Graph search trials')
     parser.add_argument('--output',type=Path,default=HOME/'Boards')
     parser.add_argument('--preview',action='store_true',help='Generate a model-ranked research Board even if evaluation was mixed.')
     args=parser.parse_args()
-    try:print(create(args.seeds,args.output,args.limit,args.preview))
+    try:print(create(args.seeds,args.output,args.limit,args.preview,args.budget))
     except ValueError as e:sys.exit(str(e))

@@ -1,8 +1,38 @@
 """Local replay panels. No titles, keys or member lists go to the trainer."""
 from pathlib import Path
-import base64,sqlite3,sys,zlib,struct,array,os
+import base64,sqlite3,sys,zlib,struct,json
 import numpy as np
 from plans import beat,TASKS,unpack
+
+def aliases(root,db):
+    # Use local identities to collapse duplicate titles across Steam signals.
+    _,w,r=np.intersect1d(np.load(root/'wishlist.ids.npy'),np.load(root/'reviews.ids.npy'),return_indices=True)
+    db.execute('CREATE TABLE overlap(wishlist INTEGER PRIMARY KEY,reviews INTEGER)')
+    db.executemany('INSERT INTO overlap VALUES(?,?)',zip(w.tolist(),r.tolist()))
+
+def title_collisions(root,db):
+    """Find literal Board matches outside the token membership used in training."""
+    trie={}
+    for tid,label in db.execute("SELECT id,label FROM catalog.topic WHERE kind='title'"):
+        node=trie
+        for c in label:node=node.setdefault(c,{})
+        node[None]=tid
+    db.execute('CREATE TABLE collisions(metric TEXT,topic INTEGER,PRIMARY KEY(metric,topic)) WITHOUT ROWID')
+    for metric in TASKS:
+        ids=set(np.load(root/(metric+'.ids.npy')).tolist())
+        invalid=set()
+        for i,title,topics in db.execute('SELECT id,title,topics FROM catalog.game WHERE available'):
+            if i not in ids:continue
+            label=title.casefold()
+            keys=set(json.loads(topics))
+            for j in range(len(label)):
+                node=trie
+                for k in range(j,len(label)):
+                    node=node.get(label[k])
+                    if node is None:break
+                    if None in node and node[None] not in keys:invalid.add(node[None])
+        db.executemany('INSERT INTO collisions VALUES(?,?)',((metric,t) for t in invalid))
+        print(metric,len(invalid),flush=True)
 
 def build(root):
     db=sqlite3.connect(root/'replay.db')
@@ -44,5 +74,8 @@ def build(root):
         db.executemany('INSERT INTO observations VALUES(?,?,?)',observations())
         db.commit()
         print(metric,h.shape,visible.sum(),flush=True)
+    aliases(root,db)
+    title_collisions(root,db)
+    db.commit()
     db.close()
 if __name__=='__main__':build(Path(sys.argv[1]))
