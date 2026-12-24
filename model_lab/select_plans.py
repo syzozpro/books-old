@@ -13,7 +13,34 @@ def evaluate(y,score):
     return float((y[above].sum(dtype=np.float64)+(k-above.sum())*y[tied].mean(dtype=np.float64))/k)
 def predict(models,x):
     return np.mean([fast(m,x,4) for m in models],axis=0)
+
+def coverage(db,p):
+    """Measure incremental reach locally. Persist rule order only, never membership."""
+    fields=p['names'].tolist()
+    x,topics,ids=p['live_x'],p['live_topic'],p['live_ids']
+    metrics=np.asarray(fields[:3])[np.argmax(x[:,:3],axis=1)]
+    lookup={(int(t),str(m),int(d)):i for i,(t,m,d) in enumerate(zip(topics,metrics,x[:,3]))}
+    choices=list(db.execute('SELECT p.topic,p.metric,p.days,p.score,p.peer FROM plan p JOIN confirmation c USING(topic,metric,days) WHERE c.observed>0.5'))
+    index=np.asarray([lookup[r[:3]] for r in choices],dtype=np.int64)
+    members=ids[index]
+    db.execute('DROP TABLE IF EXISTS discovery')
+    db.execute('CREATE TABLE discovery(method TEXT,position INTEGER,topic INTEGER,metric TEXT,days INTEGER,PRIMARY KEY(method,position)) WITHOUT ROWID')
+    for col,field in enumerate(('score','peer'),3):
+        seen=np.zeros(int(ids.max())+1,bool)
+        seen[0]=True
+        valid=np.maximum(members,0)
+        gain=np.asarray([r[col]-.5 for r in choices])
+        for position in range(10):
+            value=gain*(~seen[valid]).sum(axis=1)
+            if not len(value) or value.max()<=0:break
+            best=int(value.argmax())
+            seen[valid[best]]=True
+            row=choices[best]
+            db.execute('INSERT INTO discovery VALUES(?,?,?,?,?)',(field,position,*row[:3]))
+            gain[topics[index]==row[0]]=0
 def select(root,out,run,variants):
+    from confirm import confirm
+    confirm(root,out)
     load_native(root)
     key=base64.b64decode((root/'trial').read_bytes())
     digests={f'plans{i}':hashlib.sha256((root/f'plans{i}.bin').read_bytes()).hexdigest() for i in range(5)}
@@ -65,6 +92,7 @@ def select(root,out,run,variants):
         db.executemany('INSERT INTO plan VALUES(?,?,?,?,?,?)',((int(t),fields[int(np.argmax(v[:3]))],int(v[3]),float(sc),float(v[fields.index('peer')]),int(v[fields.index('studios')])) for t,v,sc in zip(topics,x,z)))
         db.execute('CREATE INDEX ranked ON plan(score DESC)')
         db.execute('CREATE INDEX past_ranked ON plan(peer DESC)')
+        coverage(db,p)
     print(db.execute('SELECT label,metric,days,round(score,3) FROM plan p JOIN topic t ON p.topic=t.id ORDER BY score DESC LIMIT 15').fetchall())
     db.close()
     (out/'evaluation.json').write_text(json.dumps(report,indent=2,allow_nan=False))

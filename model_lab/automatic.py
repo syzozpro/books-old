@@ -1,6 +1,6 @@
 """Build one locally ranked Board from zero or more catalog references."""
 import argparse,hashlib,json,os,re,sqlite3,sys,tempfile
-from collections import Counter,defaultdict
+from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urlparse,parse_qs
 HOME=Path(__file__).resolve().parent
@@ -21,67 +21,70 @@ def reference(db,raw):
     return game
 
 def choose(db,seeds,limit,field):
+    """Rank executable predicates, never games. References influence relevance only."""
+    import math
     if field not in ('score','peer'):raise ValueError('Invalid model status')
-    # Topic membership constrains a seeded query. No seeds means the full universe.
-    support=Counter();owners=defaultdict(set)
-    for row in seeds:
-        terms=json.loads(row['topics'])
-        title=' '+' '.join(re.findall(r'[^\W_]+',row['title'].casefold()))+' '
-        matches=[k for k,label in db.execute('SELECT DISTINCT t.id,t.label FROM topic t JOIN plan p ON p.topic=t.id WHERE t.id IN ('+
-            ','.join('?'*len(terms))+')',terms) if ' '+label+' ' in title]
-        support.update(matches or terms)
-        for term in matches or terms:owners[term].add(row['id'])
-    if seeds and not support:raise ValueError('No catalog topics found for those games.')
-    ranked='SELECT p.*,t.label,w.observed FROM plan p JOIN topic t ON p.topic=t.id JOIN confirmation w USING(topic,metric,days) '
+    owners=defaultdict(set)
+    words=defaultdict(set)
+    support={}
+    for i,s in enumerate(seeds):
+        for k in json.loads(s['topics']):owners[k].add(i)
+    sql="""SELECT p.*,t.label,t.kind,t.second,t.support,w.observed FROM plan p
+            JOIN topic t ON p.topic=t.id JOIN confirmation w USING(topic,metric,days) """
     if seeds:
-        db.execute('CREATE TEMP TABLE requested(id INTEGER PRIMARY KEY,support INTEGER)')
-        db.executemany('INSERT INTO requested VALUES(?,?)',support.items())
-        ranked+='JOIN requested q ON p.topic=q.id ORDER BY q.support DESC,'
-    else:ranked+='ORDER BY '
-    ranked+='p.'+field+' DESC, p.topic,p.metric,p.days'
-    def identity(title):return ''.join(c for c in title.casefold() if c.isalnum())
-    seen={r['studio'] for r in seeds}
-    titles={identity(r['title']) for r in seeds}
-    chosen=[];topics=set();total=0;covered=set()
-    def ordered():
-        skipped=[]
-        for candidate in db.execute(ranked):
-            if seeds and len(covered)<len(seeds) and not owners[candidate['topic']]-covered:
-                skipped.append(candidate)
+        db.execute('CREATE TEMP TABLE requested(id INTEGER PRIMARY KEY)')
+        db.executemany('INSERT INTO requested VALUES(?)',((k,) for k in owners))
+        sql+=' JOIN requested q ON p.topic=q.id '
+        for label,kind,count,key in db.execute('SELECT label,kind,support,t.id FROM topic t JOIN requested q USING(id)'):
+            if kind=='title':words[label].update(owners[key])
+            elif kind=='tag':support[label]=count
+    else:
+        sql+=' JOIN discovery d USING(topic,metric,days) WHERE d.method=? ORDER BY d.position'
+    if seeds:sql+=' WHERE w.observed>0.5 AND p.'+field+'>0.5 ORDER BY p.'+field+' DESC,p.topic,p.metric,p.days'
+    def fields(r):
+        return {r['label'],r['second']}-{''}
+    def objective(r):
+        # Inverse frequency downweights ubiquitous attributes. A title term backed
+        # by an actual tag is stronger evidence than the same word on its own.
+        attrs=fields(r)
+        ids=owners[r['topic']]
+        agreement=sum(len(words[a]&ids) for a in attrs if a in support)
+        info=sum(math.log1p(population/support[a]) for a in attrs if a in support)
+        if not info:info=math.log1p(population/r['support'])
+        return (r[field]-.5)*info*(len(ids)+agreement)
+    ranked=db.execute(sql,() if seeds else (field,))
+    if seeds:
+        population=db.execute('SELECT COUNT(*) FROM game').fetchone()[0]
+        ranked=sorted(ranked,key=objective,reverse=True)
+    used=[];chosen=[];covered=set();capacity=0
+    def order():
+        deferred=[]
+        for r in ranked:
+            if len(covered)<len(seeds) and not (owners[r['topic']]-covered):
+                deferred.append(r)
                 continue
-            yield candidate
-            if seeds and len(covered)==len(seeds) and skipped:
-                yield from skipped
-                skipped.clear()
-        yield from skipped
-    for r in ordered():
-        if total>=limit and not (owners[r['topic']]-covered):continue
-        # A preview must show real movement as well as modeled potential.
-        if r['observed']<=.5 or r[field]<=.5:continue
-        concept=(r['topic'],r['metric'] if seeds else None)
-        if concept in topics:continue
-        ids=list(map(int,r['ids'].split(',')))
-        lookup={k:(s,identity(title)) for k,s,title in db.execute('SELECT id,studio,title FROM game WHERE available AND id IN ('+','.join('?'*len(ids))+')',ids)}
-        keep=[];local=set()
-        for g in ids:
-            if g not in lookup:continue
-            studio,title=lookup[g]
-            if not title or title in local or title in titles or studio in seen:continue
-            local.add(title);keep.append(g)
-        if len(keep)<4 or (not seeds and len(keep)!=len(ids)):continue
-        seen.update(lookup[g][0] for g in keep)
-        titles.update(local)
-        topics.add(concept)
-        covered.update(owners[r['topic']])
-        chosen.append(dict(r,keys=keep))
-        total+=len(keep)
-        if total>=limit and (len(covered)==len(seeds) or len(chosen)>=limit):break
+            yield r
+            if len(covered)==len(seeds) and deferred:
+                yield from deferred
+                deferred.clear()
+        yield from deferred
+    for r in order():
+        attrs=fields(r)
+        if any((attrs<=old or old<=attrs) and r['metric']==m for old,m in used) and not (owners[r['topic']]-covered):continue
+        if seeds and r['kind']=='title' and not attrs.intersection(support):
+            # Require corroboration for a solitary word when a taxonomy match exists.
+            if len(r['label'].split())==1 and owners[r['topic']]<=covered and support:continue
+        chosen.append(dict(r))
+        used.append((attrs,r['metric']));covered.update(owners[r['topic']])
+        capacity+=r['breadth']
+        if (capacity>=limit and len(covered)==len(seeds)) or len(chosen)>=min(limit,10):break
     if not chosen:raise ValueError('No supported trends for that selection. Try a different group.')
-    for row in seeds:
-        if row['id'] not in covered:print('No eligible match in the shortlist for '+row['title'],file=sys.stderr)
+    for i,s in enumerate(seeds):
+        if i not in covered:print('No eligible rule in the shortlist for '+s['title'],file=sys.stderr)
     return chosen
 
 def graph(choices,seeds,limit,stamp):
+    """Compile only editable native Board sources, filters and runtime calculations."""
     nodes=[];edges=[];groups=[]
     def add(n,t,x,y,o,*links):
         nodes.append(dict(id=n,type=t,x=x,y=y,options=o))
@@ -89,32 +92,51 @@ def graph(choices,seeds,limit,stamp):
     def builtin(n,t,x,y,settings,*links):
         add(n,t,x,y,dict(values={k:json.dumps(v) for k,v in settings.items()}),*links)
     outputs=[]
-    for i,row in enumerate(choices):
-        y=100+i*360
+    for i,r in enumerate(choices):
+        y=120+i*480
         key='p'+str(i)
-        ids=[key+'_'+x for x in ('topic','pace','positive','keep')]
-        src,pace,pos,keep=ids
-        label=' '.join(row['label'].split())[:54]
-        metric=row['metric']
-        title=f"{label} · {metric} · {row['days']}d"
-        pin=dict(id='pool',name='Candidates',type='games',default=','.join(map(str,row['keys'])))
-        outlet=dict(id='games',name='Games',type='games')
-        # No executable text from the catalog is interpolated into the script.
-        add(src,'custom',220,y,dict(runtime='javascript',name=label,inputs=[],output='Games',
-            ports=dict(inputs=[pin],outputs=[outlet]),
-            script='// Candidate snapshot '+stamp+'\nreturn games.filter(g => g.availability !== "removed");'))
-        builtin(pace,'momentum',585,y,dict(metric=metric,days=row['days']),(src,'games','games'))
-        builtin(pos,'compare',935,y+130,dict(operator='>',b=0),(pace,'value','a'))
-        builtin(keep,'branch',1280,y,{},(pace,'games','games'),(pos,'result','condition'))
-        outputs.append((keep,'true',''))
-        groups.append(dict(id=key,name=title,color={'wishlist':'#ad94ff','reviews':'#73b6ef','installs':'#53c9b2'}[metric],members=ids))
-    y=100+180*(len(choices)-1)
+        start=len(nodes)
+        metric=r['metric']
+        src=key+'_source'
+        if metric=='wishlist':
+            add(src,'wishlists',100,y,dict(order='primary'))
+        else:
+            platform,order={'installs':('mobile','installs_desc'),'reviews':('windows','rating_count_desc')}[metric]
+            add(src,'catalog',100,y,dict(platform=platform,order=order,availability='live',category='game'))
+        prev=src
+        for j,term in enumerate(filter(None,(r['label'],r['second']))):
+            n=key+'_match'+str(j)
+            if r['kind']=='title':
+                add(n,'keywords',420,y,dict(terms=[term],match='all',field='title'),(prev,))
+            else:
+                add(n,'category',420+j*310,y,dict(value=term),(prev,))
+            prev=n
+        # Keep large history reads bounded after both filters. This cap never
+        # limits which IDs may enter the source, and is visible on the canvas.
+        if metric!='wishlist' and r['support']>5000:
+            add(key+'_bound','limit',1040,y,dict(count=5000),(prev,))
+            prev=key+'_bound'
+        x=1440 if prev.endswith('_bound') else (1140 if r['second'] else 835)
+        pace,pos,keep,one,top=[key+'_'+a for a in ('pace','positive','keep','studio','top')]
+        builtin(pace,'momentum',x,y,dict(metric=metric,days=r['days']),(prev,'','games'))
+        builtin(pos,'compare',x+365,y+155,dict(operator='>',b=0),(pace,'value','a'))
+        builtin(keep,'branch',x+690,y,{},(pace,'games','games'),(pos,'result','condition'))
+        builtin(one,'unique',x+1060,y,dict(field='developer'),(keep,'true','games'))
+        add(top,'limit',x+1380,y,dict(count=min(limit,10)),(one,'games',''))
+        outputs.append((top,))
+        name=' + '.join(filter(None,[r['label'],r['second']]))[:54]
+        groups.append(dict(id=key,name=f"{name} · {metric} · {r['days']}d",
+            color={'wishlist':'#ad94ff','reviews':'#73b6ef','installs':'#53c9b2'}[metric],
+            members=[n['id'] for n in nodes[start:]]))
+    y=120+240*(len(choices)-1)
+    x=max(n['x'] for n in nodes)+375
     if len(outputs)>1:
-        add('combine','merge',1630,y,dict(mode='balanced' if len(seeds)>1 else 'priority',view='groups'),*outputs)
+        add('combine','merge',x,y,dict(mode='balanced',view='groups'),*outputs)
         outputs=[('combine',)]
-    add('take','limit',1950,y,dict(count=limit),*outputs)
-    add('out','output',2270,y,dict(mode='priority',view='games'),('take',))
-    name='Discovery preview · '+(seeds[0]['title'] if len(seeds)==1 else str(len(seeds))+' games' if seeds else stamp)
+        x+=315
+    add('take','limit',x,y,dict(count=limit),*outputs)
+    add('out','output',x+315,y,dict(mode='priority',view='games'),('take',))
+    name='Live discovery · '+(seeds[0]['title'] if len(seeds)==1 else str(len(seeds))+' games' if seeds else 'Automatic')
     return dict(format='the-eye-flow',version=1,name=name[:80],graph=dict(version=3,nodes=nodes,edges=edges,groups=groups))
 
 def create(raw,folder,limit,preview=False):
@@ -147,7 +169,7 @@ def create(raw,folder,limit,preview=False):
     with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=folder,delete=False) as f:f.write(content)
     os.replace(f.name,file)
     print('Model-ranked plans' if meta['passed'] else 'Experimental model · manual review' if preview else 'Observed trends · model held for review',file=sys.stderr)
-    for row in choices:print(f"{row['label']} · {row['metric']} · {row['days']}d · {len(row['keys'])} games",file=sys.stderr)
+    for group in flow['graph']['groups']:print(group['name'],file=sys.stderr)
     return file
 
 if __name__=='__main__':
