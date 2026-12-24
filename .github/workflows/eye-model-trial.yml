@@ -1,9 +1,10 @@
-name: Board model evaluation
+name: Automatic Board discovery
 on:
   push:
     branches: [experiment/eye-prediction-166]
     paths:
       - 'model_lab/train.py'
+      - 'model_lab/discovery.py'
       - '.github/workflows/eye-model-trial.yml'
 permissions:
   contents: read
@@ -19,7 +20,7 @@ jobs:
       fail-fast: false
       max-parallel: 60
       matrix:
-        target: [installs, reviews, wishlist, apple, ms]
+        target: [plans0, plans1, plans2, plans3, plans4]
         variant: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     env:
       TARGET: ${{ matrix.target }}
@@ -42,14 +43,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for attempt in 1 2 3; do
-            gh release download board-data-166-bze4 --pattern "$TARGET.bin" --clobber && exit 0
+            gh release download board-plans-166-r6yy --pattern "$TARGET.bin" --clobber && exit 0
             sleep $((attempt * 4))
           done
           exit 1
       - name: Train, validate and test portable scorer
         env:
-          TRIAL_KEY: ${{ secrets.BOARD_LAB_166_BZE4 }}
-        run: python model_lab/train.py "$TARGET" "$VARIANT"
+          TRIAL_KEY: ${{ secrets.BOARD_PLANS_166_R6YY }}
+        run: python model_lab/discovery.py "$TARGET" "$VARIANT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: result-${{ matrix.target }}-${{ matrix.variant }}
