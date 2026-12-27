@@ -5,6 +5,7 @@ require_once __DIR__.'/mobile-write.php';require_once __DIR__.'/steam-facets.php
 /** Persist Steam listing fields once; review metrics belong to the metric writer. */
 function v2_save_steam_detail(array $record):bool {
  steam_detail_documents([$record],[['appid'=>$record['appid']??null]]);
+ if(array_key_exists('has_demo',$record)&&!is_bool($record['has_demo']))throw new InvalidArgumentException('Invalid Steam demo flag');
  foreach(['description'=>2000000,'short_description'=>2000000,'release_label'=>255] as $key=>$limit)if(isset($record[$key])&&(!is_string($record[$key])||!preg_match('//u',$record[$key])||mb_strlen($record[$key])>$limit))throw new InvalidArgumentException('Invalid '.$key);
  if(isset($record['achievements'])&&(!is_int($record['achievements'])||$record['achievements']<0||$record['achievements']>4294967295))throw new InvalidArgumentException('Invalid achievements');
  foreach(['screenshots','trailers','genres','publishers','categories'] as $key){if(!array_key_exists($key,$record))continue;if(!is_array($record[$key])||!array_is_list($record[$key])||count($record[$key])>1000)throw new InvalidArgumentException('Invalid '.$key);}
@@ -16,6 +17,7 @@ function v2_save_steam_detail(array $record):bool {
   $q=$db->prepare("SELECT id,catalog_checked_at FROM games WHERE package=? AND platform='windows' FOR UPDATE");$q->execute(['steam:'.$record['appid']]);$game=$q->fetch();if(!$game)throw new InvalidArgumentException('Discover the Steam game first');$id=(int)$game['id'];
   $q=$db->prepare("SELECT checked_at FROM store_details WHERE game_id=? AND source='steam'");$q->execute([$id]);$at=$q->fetchColumn();if($at!==false&&(int)$at>=$record['checked_at'])return false;
   $cols=['game_id','source','checked_at'];$values=[$id,'steam',$record['checked_at']];foreach(['release_label','achievements'] as $key)if(array_key_exists($key,$record)){$cols[]=$key;$values[]=$record[$key];}
+  if(array_key_exists('has_demo',$record)){$cols[]='has_demo';$values[]=(int)$record['has_demo'];}
   v2_upsert_rows($db,'store_details',$cols,[$values]);
   foreach(['header_image'=>'artwork_fallback','card_image'=>'card_image'] as $key=>$column)if(array_key_exists($key,$record)&&(int)$record['checked_at']>=(int)($game['catalog_checked_at']??0))$db->prepare("UPDATE game_details SET $column=? WHERE game_id=?")->execute([$record[$key],$id]);
   $description=$record['description']??null;if(is_string($description))$db->prepare('UPDATE game_details SET description=? WHERE game_id=?')->execute([$description,$id]);

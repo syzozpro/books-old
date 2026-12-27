@@ -19,6 +19,32 @@ def fixture():
 
 
 class SteamTests(unittest.TestCase):
+    def test_demo_relationship_only_sends_boolean(self):
+        game = dict(fixture(), visible=True, name='A game Demo')
+        for related, expected in [
+            ({'demo_appid': [11]}, True),
+            ({'demos': [{'appid': 12, 'label': 'Play'}]}, True),
+            ({'demo_appid': [11, 12], 'demos': [{'appid': 11}]}, True),
+            ({'demo_appid': [0], 'demos': [{'appid': 12}]}, True),
+            ({'provides_engine_appid': [11]}, False),
+            ({'demo_appid': [], 'demos': []}, False),
+        ]:
+            with self.subTest(related=related):
+                row, detail = listing_record(10, dict(game, related_items=related), 1800000000, {})
+                self.assertIs(detail['has_demo'], expected)
+                self.assertNotIn('has_demo', row)
+                for field in ('related_items', 'demo_appid', 'demos'):
+                    self.assertNotIn(field, row.keys() | detail.keys())
+        self.assertIs(listing_record(10, game, 1800000000, {})[1]['has_demo'], False)
+
+    def test_unusable_demo_data_cannot_clear_saved_flag(self):
+        for related in (None, [], {'demo_appid': 11}, {'demos': [None]}, {'demos': [{}]},
+                        {'demo_appid': [True, '11', 0, 10, -1, 2**32]}):
+            game = dict(fixture(), visible=True, related_items=related)
+            self.assertNotIn('has_demo', listing_record(10, game, 1800000000, {})[1])
+        for game in (fixture(), dict(fixture(), visible=False)):
+            self.assertNotIn('has_demo', listing_record(10, game, 1800000000, {})[1])
+
     def test_identity_alias_requires_matching_requested_id_and_canonical_path(self):
         item={**fixture(),'appid':20,'store_url_path':'app/20/Canonical_game'}
         self.assertEqual(neutral_listing_issue(10,item),{'code':'steam_identity_alias','source_result':1,'canonical_appid':20,'store_url_path':'app/20/Canonical_game'})

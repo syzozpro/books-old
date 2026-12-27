@@ -61,6 +61,29 @@ def neutral_listing_issue(appid, item):
     return None
 
 
+def _has_demo(appid, item):
+    """Read the demo relationship on a verified StoreBrowse game, never its title."""
+    related = item.get('related_items', {})
+    if not isinstance(related, dict):
+        return None
+    malformed = False
+    for key in ('demo_appid', 'demos'):
+        entries = related.get(key, [])
+        if not isinstance(entries, list):
+            malformed = True
+            continue
+        for entry in entries:
+            demo = entry if key == 'demo_appid' else (entry.get('appid') if isinstance(entry, dict) else None)
+            if type(demo) is int and 0 < demo < 2**32 and demo != appid:
+                return True
+            malformed = True
+    # StoreBrowse omits empty repeated fields, sometimes the entire related_items
+    # object. Only a visible listing can remove a previously observed demo.
+    if not malformed and item.get('visible') is True:
+        return False
+    return None
+
+
 def listing_record(appid, item, checked_at, tag_names):
     if type(appid) is not int or not 1 <= appid <= 2**32-1 or type(checked_at) is not int or checked_at < 1:
         raise ValueError('Invalid identity/time')
@@ -178,6 +201,9 @@ def listing_record(appid, item, checked_at, tag_names):
                     if not isinstance(video, dict) or not isinstance(video.get('encoding'), str) or not isinstance(video.get('cdn_path'), str) or not video['cdn_path'].startswith(str(appid)+'/') or '..' in video['cdn_path'] or '://' in video['cdn_path']:
                         raise ValueError('Invalid trailer stream')
     detail = store_detail_json(row, {**item, 'basic_info': basic}, checked_at)
+    has_demo = _has_demo(appid, item)
+    if has_demo is not None:
+        detail['has_demo'] = has_demo
     detail.pop('genres', None)  # StoreBrowse tags are not a complete genre list.
     for company in ('publishers', 'developers'):
         if company not in basic:
