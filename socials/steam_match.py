@@ -77,7 +77,7 @@ class SteamMatcher:
                 raise ValueError("Invalid Steam game")
             self._ids.add(appid)
             normalized = _normalize(name)
-            if "|" in normalized or _METADATA.search(normalized):
+            if "|" in normalized or _METADATA.search(normalized) or _SEQUEL_POSSESSIVE.search(name):
                 self._literal[normalized] = _key(_WORDS.findall(normalized))
             frequency.update(set(_WORDS.findall(normalized)))
             # Join only catalog hyphens inside words (Middle-earth → MiddleEarth).

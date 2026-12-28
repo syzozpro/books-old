@@ -113,6 +113,8 @@ class SteamMatchTest(unittest.TestCase):
         matcher = SteamMatcher({1: "Resident Evil", 2: "Resident Evil 3", 3: "Garry's Mod"})
         self.assertEqual(matcher.match("Resident Evil 3's Final Boss Was INSANE"), [2])
         self.assertEqual(matcher.match("I installed Garry's Mod yesterday"), [3])
+        self.assertEqual(SteamMatcher({1: "A 90's Adventure Game", 2: "Adventure Game"}).match(
+            "A 90's Adventure Game"), [1])
         self.assertEqual(self.match("Portal #2 - challenging puzzles"), [40])
         self.assertEqual(self.match("Rust: my best run"), [260])
         self.assertEqual(self.match("The Last Stand gameplay"), [])
