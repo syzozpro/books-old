@@ -1,0 +1,101 @@
+name: Socials server collection
+run-name: Socials · ${{ inputs.input_tag }}
+on:
+  workflow_dispatch:
+    inputs:
+      input_tag:
+        description: Immutable server snapshot tag
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: socials-server-collection
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Check release identity
+        env:
+          INPUT_TAG: ${{ inputs.input_tag }}
+        run: |
+          [[ "$INPUT_TAG" =~ ^social-input-(manual|cycle)-[0-9a-f]{1,32}$ && "$GITHUB_REF" == "refs/tags/$INPUT_TAG" ]]
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            socials
+            catalog_pipeline
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --quiet requests==2.33.1 cryptography==46.0.7
+      - name: Check mixed, all-known, duplicate and retry cases offline
+        run: python -m unittest socials.test_sync_plan socials.test_inventory socials.test_incremental socials.test_verify_sync
+      - name: Download encrypted host snapshot
+        env:
+          INPUT_TAG: ${{ inputs.input_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$INPUT_TAG" --repo "$GITHUB_REPOSITORY" --pattern social.enc
+      - name: Verify Steam and YouTube inventories
+        env:
+          INPUT_TAG: ${{ inputs.input_tag }}
+          BENCH_KEY: ${{ secrets.SOCIALS_SYNC_KEY }}
+        run: python -m socials.sync_plan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: socials-plan
+          path: channels.enc
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+  collect:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      max-parallel: 60
+      matrix:
+        slot: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59]
+    uses: ./.github/workflows/socials-partition.yml
+    with:
+      slot: ${{ matrix.slot }}
+      plan_commit: server
+    secrets:
+      bench_key: ${{ secrets.SOCIALS_SYNC_KEY }}
+  verify:
+    if: always() && !cancelled() && needs.prepare.result == 'success'
+    needs: [prepare, collect]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            socials
+            catalog_pipeline
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --quiet requests==2.33.1 cryptography==46.0.7
+      - uses: actions/download-artifact@v4
+        with:
+          name: socials-plan
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: socials-pass-*
+          path: passes
+      - name: Verify all partitions without importing results
+        env:
+          BENCH_KEY: ${{ secrets.SOCIALS_SYNC_KEY }}
+        run: python -m socials.verify_sync
+      - uses: actions/upload-artifact@v4
+        with:
+          name: socials-summary
+          path: summary.json
+          retention-days: 1
+          if-no-files-found: error

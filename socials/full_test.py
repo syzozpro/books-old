@@ -15,8 +15,10 @@ from urllib3.util.retry import Retry
 
 from catalog_pipeline.artifact_crypto import transform
 from socials.collect_channel import (
-    CHANNELS_PER_JOB, JOB_COUNT, MAX_REQUESTS, NoRegularVideos, channel_path, discover, enrich, local, video_info,
+    CHANNELS_PER_JOB, JOB_COUNT, MAX_REQUESTS, NoRegularVideos, channel_path, discover, enrich, local,
+    video_info, video_views,
 )
+from socials.inventory import split_videos
 
 RETRY_PASSES = 3
 RETRY_SECONDS = 5
@@ -43,8 +45,11 @@ def defer_retries():
 class Sample:
     """Keep successful readings and playlist order across encrypted job artifacts."""
 
-    def __init__(self, path):
+    def __init__(self, path, known=None):
         self.path = path
+        # The inventory identifies refreshes. Only readings from this run go into videos.
+        self.incremental = known is not None
+        self.known = dict.fromkeys(known or ())
         self.channel = None
         self.videos = {}
         self.errors = {}
@@ -64,23 +69,42 @@ class Sample:
                 self.retry_after = max(self.retry_after, time() + delay)
         return code
 
+    def check_reading(self, vid, video):
+        if type(video["views"]) is not int or video["views"] < 0 or video["video_id"] != vid:
+            raise ValueError("Invalid reading")
+        if vid in self.known:
+            if set(video) != {"video_id", "views"}:
+                raise ValueError("Unexpected metadata for known video")
+        elif "release_date" not in video:
+            raise ValueError("Incomplete video reading")
+
     @classmethod
-    def restore(cls, record):
-        item = cls(record["path"])
+    def restore(cls, record, known=None):
+        item = cls(record["path"], known)
         item.retry_after = record.get("retry_after", 0)
         item.error = record.get("error") or record.get("skipped")
         if item.error:
             item.detail = record.get("detail", "")
             return item
         item.channel = record["channel"]
+        if item.incremental and set(item.channel) != {"subscriber_count", "total_videos"}:
+            raise ValueError("Unexpected channel metadata")
         item.source = record["source"]
         item.collected_at = record["collected_at"]
-        item.videos = {v["video_id"]: v for v in record["videos"]}
+        for video in record["videos"]:
+            vid = video["video_id"]
+            item.check_reading(vid, video)
+            if vid in item.videos:
+                raise ValueError("Duplicate video checkpoint")
+            item.videos[vid] = video
         item.errors = record["errors"]
         # Use IDs only for missing entries. Never persist browser context or tokens.
         ids = record.get("video_order", list(item.videos))
-        if (not 0 < len(ids) <= 100 or len(set(ids)) != len(ids)
-                or set(ids) != set(item.videos) | set(item.errors)
+        item.discovered = record["discovered"] if item.incremental else len(ids)
+        unique = set(ids)
+        if (not 0 < item.discovered <= 100 or len(unique) != len(ids)
+                or not item.known.keys() <= unique or len(ids) - len(item.known) > item.discovered
+                or unique != set(item.videos) | set(item.errors)
                 or item.videos.keys() & item.errors.keys()):
             raise ValueError("Inconsistent video checkpoint")
         item.rows = [{"video_id": vid} for vid in ids]
@@ -91,20 +115,41 @@ class Sample:
         self.blocked = self.error = None
         if self.channel is None:
             try:
-                self.channel, self.context, self.rows, self.source = discover(self.path, 100)
+                if self.incremental:
+                    channel, self.context, rows, self.source = discover(self.path, 100, counts_only=True)
+                    self.discovered = len(rows)
+                    new, refresh = split_videos(rows, self.known)
+                    self.rows = new + [{"video_id": vid} for vid in refresh]
+                    self.channel = {k: channel[k] for k in ("subscriber_count", "total_videos")}
+                else:
+                    self.channel, self.context, self.rows, self.source = discover(self.path, 100)
+                    self.discovered = len(self.rows)
             except Exception as exc:
                 self.error = self.failure(exc)
-                self.detail = str(exc)[:250]
+                if not self.incremental:
+                    self.detail = str(exc)[:250]
                 return
+        # Checkpoints contain IDs only. Renew the context once for pending counts,
+        # without changing the batch if the latest uploads have moved since discovery.
+        context_error = None
         for row in self.rows:
             vid = row["video_id"]
             previous = self.videos.get(vid)
-            if (previous and previous["release_date"]) or self.errors.get(vid) in PERMANENT:
+            if (previous and (vid in self.known or previous["release_date"])) or self.errors.get(vid) in PERMANENT:
                 continue
             if self.blocked:
                 if previous is None:
                     self.errors.setdefault(vid, "deferred_" + self.blocked)
                 continue
+            if vid in self.known and self.context is None:
+                if context_error is None:
+                    try:
+                        self.context = discover(self.path, 100, counts_only=True)[1]
+                    except Exception as exc:
+                        context_error = self.failure(exc)
+                if context_error:
+                    self.errors[vid] = context_error
+                    continue
             try:
                 if previous:
                     # A missing date never invalidates or replaces a verified count.
@@ -113,9 +158,11 @@ class Sample:
                     if info.get("release_date_estimated"):
                         previous["release_date_estimated"] = True
                 else:
-                    video = enrich(row, self.context, watch_only="title" not in row, date_error=self.failure)
-                    if type(video["views"]) is not int or video["views"] < 0 or video["video_id"] != vid:
-                        raise ValueError("Invalid reading")
+                    if vid in self.known:
+                        video = {"video_id": vid, "views": video_views(vid, self.context)}
+                    else:
+                        video = enrich(row, self.context, watch_only="title" not in row, date_error=self.failure)
+                    self.check_reading(vid, video)
                     self.videos[vid] = video
                     self.errors.pop(vid, None)
             except Exception as exc:
@@ -128,7 +175,7 @@ class Sample:
         if self.error:
             return self.error not in PERMANENT
         return (any(code not in PERMANENT for code in self.errors.values())
-                or any(not v["release_date"] for v in self.videos.values()))
+                or any(not v["release_date"] for vid, v in self.videos.items() if vid not in self.known))
 
     def record(self):
         out = self._record()
@@ -136,12 +183,16 @@ class Sample:
             out["retry_after"] = self.retry_after
         if self.errors:
             out["video_order"] = [row["video_id"] for row in self.rows]
+        if self.incremental and not self.error:
+            out["discovered"] = self.discovered
         return out
 
     def _record(self):
         if self.error == SKIPPED:
             return {"path": self.path, "skipped": SKIPPED}
         if self.error:
+            if self.incremental:
+                return {"path": self.path, "error": self.error}
             return {"path": self.path, "error": self.error, "detail": self.detail}
         ordered = [self.videos[row["video_id"]] for row in self.rows if row["video_id"] in self.videos]
         return {"path": self.path, "channel": self.channel, "source": self.source,
@@ -169,23 +220,32 @@ def collect_pass(samples, number):
     return dict(attempted=len(pending), outstanding=sum(s.needs_retry() for s in samples))
 
 
-def restore(slot, dest, key, run_id, number, paths):
+def restore(slot, dest, key, run_id, number, paths, inventory=None):
     transform(Path("previous") / f"results-{slot}.enc", dest, key,
               f"socials-{run_id}-{slot}-{number - 1}", decrypt=True)
     with gzip.open(dest, "rt", encoding="utf8") as saved:
-        samples = [Sample.restore(json.loads(line)) for line in saved]
-    if [s.path for s in samples] != paths:
+        samples = []
+        for index, line in enumerate(saved):
+            record = json.loads(line)
+            if index >= len(paths) or record.get("path") != paths[index]:
+                raise ValueError("The checkpoint does not match this partition")
+            known = inventory[record["path"]] if inventory is not None else None
+            samples.append(Sample.restore(record, known))
+    if len(samples) != len(paths):
         raise ValueError("The checkpoint does not match this partition")
     return samples
 
 
-def run(slot, inputs, dest, key, run_id, number=0):
+def run(slot, inputs, dest, key, run_id, number=0, *, inventory=None):
     if not 0 <= number <= RETRY_PASSES:
         raise ValueError("Invalid retry number")
     paths = inputs[slot::JOB_COUNT]
-    samples = (restore(slot, dest, key, run_id, number, paths) if number else
-               [Sample(path) for path in paths])
-    totals = Counter(assigned=len(samples))
+    if inventory is not None and any(not isinstance(inventory.get(path), list) for path in paths):
+        raise ValueError("Missing or invalid channel inventory")
+    samples = (restore(slot, dest, key, run_id, number, paths, inventory) if number else
+               [Sample(path, inventory[path] if inventory is not None else None) for path in paths])
+    totals = Counter(assigned=len(samples), new=0, refreshed=0, dated=0, estimated_dates=0,
+                     missing_dates=0, exact=0, missing=0)
     failures = Counter()
     start = perf_counter()
     print(f"Slot {slot}: {len(samples)} assigned, up to {min(MAX_REQUESTS, CHANNELS_PER_JOB)} "
@@ -207,15 +267,19 @@ def run(slot, inputs, dest, key, run_id, number=0):
                 continue
             n = len(sample.videos)
             missing = len(sample.errors)
-            dated = sum(bool(v["release_date"]) for v in sample.videos.values())
+            new = [v for vid, v in sample.videos.items() if vid not in sample.known]
+            dated = sum(bool(v["release_date"]) for v in new)
             totals[sample.source] += 1
             totals["icons"] += int(bool(sample.channel.get("icon_url")))
             totals["exact"] += n
+            totals["new"] += len(new)
+            totals["refreshed"] += n - len(new)
             totals["dated"] += dated
-            totals["estimated_dates"] += sum(bool(v.get("release_date_estimated")) for v in sample.videos.values())
+            totals["missing_dates"] += len(new) - dated
+            totals["estimated_dates"] += sum(bool(v.get("release_date_estimated")) for v in new)
             totals["missing"] += missing
-            totals["short"] += int(n + missing < 100)
-            totals["partial" if missing or n != dated else "complete"] += 1
+            totals["short"] += int(sample.discovered < 100)
+            totals["partial" if missing or len(new) != dated else "complete"] += 1
             failures.update(sample.errors.values())
     transform(dest, f"results-{slot}.enc", key, f"socials-{run_id}-{slot}-{number}")
     report = dict(slot=slot, seconds=round(perf_counter()-start, 2), totals=totals,
@@ -231,13 +295,14 @@ def run(slot, inputs, dest, key, run_id, number=0):
             print(f"### Job {slot} · {totals['complete']}/{totals['assigned']} complete", file=out)
             print(f"{totals['failed']} failed · {totals['partial']} partial · "
                   f"{totals['skipped']} without regular videos · "
-                  f"{totals['icons']} channel icons · {totals['exact']} exact counts · "
-                  f"{totals['dated']} publication dates ({totals['estimated_dates']} estimated)\n", file=out)
+                  f"{totals['exact']} exact counts ({totals['new']} new, {totals['refreshed']} refreshed) · "
+                  f"{totals['dated']} publication dates ({totals['estimated_dates']} estimated) · "
+                  f"{totals['missing_dates']} missing dates\n", file=out)
             print("|Pass|Channels attempted|Still retryable|\n|---|---:|---:|", file=out)
             print(f"|{number or 'Initial'}|{progress['attempted']}|{remaining}|", file=out)
     if totals["failed"] or totals["partial"]:
         print(f"::warning::{totals['failed']} failed channels, {totals['partial']} partial. "
-              f"{totals['exact'] - totals['dated']} missing dates. See summary artifact.")
+              f"{totals['missing_dates']} missing dates. See summary artifact.")
     if samples and not totals["exact"]:
         print("::warning::No confirmed video counts. Saved the report without inventing any view counts.")
 
@@ -248,6 +313,13 @@ def main():
     if not 0 <= slot < JOB_COUNT:
         raise ValueError("Invalid job index")
     with TemporaryDirectory() as temp:
+        if os.environ.get("SOCIALS_SYNC") == "true":
+            from socials.sync_plan import read_plan
+            run_id = os.environ["GITHUB_RUN_ID"]
+            inventory = read_plan("input/channels.enc", key, run_id)
+            run(slot, list(inventory), Path(temp) / "results.jsonl.gz", key, run_id,
+                int(os.environ.get("ROUND", "0")), inventory=inventory)
+            return
         plan = Path(temp) / "channels.json"
         transform("input/channels.enc", plan, key, "socials-plan-v1", decrypt=True)
         paths = json.loads(plan.read_text())
@@ -259,4 +331,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        if os.environ.get("SOCIALS_SYNC") == "true":
+            raise SystemExit("Socials collection failed: " + type(exc).__name__) from None
+        raise

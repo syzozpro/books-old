@@ -35,12 +35,18 @@ jobs:
             socials
             catalog_pipeline
       - uses: actions/checkout@v7
+        if: inputs.plan_commit != 'server'
         with:
           persist-credentials: false
           ref: ${{ inputs.plan_commit }}
           path: input
           sparse-checkout: channels.enc
           sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        if: inputs.plan_commit == 'server'
+        with:
+          name: socials-plan
+          path: input
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -56,6 +62,7 @@ jobs:
           SLOT: ${{ inputs.slot }}
           ROUND: ${{ inputs.round }}
           BENCH_KEY: ${{ secrets.bench_key }}
+          SOCIALS_SYNC: ${{ inputs.plan_commit == 'server' }}
         run: python -u -m socials.full_test
       - uses: actions/upload-artifact@v7
         with:

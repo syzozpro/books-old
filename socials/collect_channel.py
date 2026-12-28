@@ -27,9 +27,11 @@ MAX_REQUESTS = 50
 PAGE_SIZE = 30
 VIDEO_DETAILS = ("/youtubei/v1/player?prettyPrint=false&fields=videoDetails(videoId,title,viewCount,thumbnail),"
                  "microformat/playerMicroformatRenderer/publishDate")
-VIDEO_STATS = ("/youtubei/v1/updated_metadata?prettyPrint=false&fields=actions/updateDateTextAction/dateText,"
-              "frameworkUpdates/entityBatchUpdate/mutations/payload/"
-              "viewCountEntity(viewCountNumber,unlabeledViewCountValue)")
+METADATA_QUERY = "/youtubei/v1/updated_metadata?prettyPrint=false&fields="
+VIEW_FIELDS = ("frameworkUpdates/entityBatchUpdate/mutations/payload/"
+               "viewCountEntity(viewCountNumber,unlabeledViewCountValue)")
+VIDEO_STATS = METADATA_QUERY + "actions/updateDateTextAction/dateText," + VIEW_FIELDS
+VIDEO_VIEWS = METADATA_QUERY + VIEW_FIELDS
 PAGE_FIELDS = (
     "onResponseReceivedActions/appendContinuationItemsAction/continuationItems("
     "richItemRenderer/content(lockupViewModel/contentId,videoRenderer/videoId),"
@@ -229,8 +231,7 @@ def release_fields(value):
     return {"release_date": None}
 
 
-def video_stats(video_id, context):
-    data = fetch(VIDEO_STATS, {"context": context, "videoId": video_id})
+def exact_views(data):
     entity = find(data, "viewCountEntity") or {}
     value = entity.get("viewCountNumber")
     if value is None:
@@ -239,8 +240,18 @@ def video_stats(video_id, context):
             value = text.replace(",", "")
     if not re.fullmatch(r"[0-9]+", str(value)):
         raise ValueError("Missing exact views")
+    return int(value)
+
+
+def video_views(video_id, context):
+    """Read only the exact counter. Leave missing readings for the caller to retry."""
+    return exact_views(fetch(VIDEO_VIEWS, {"context": context, "videoId": video_id}))
+
+
+def video_stats(video_id, context):
+    data = fetch(VIDEO_STATS, {"context": context, "videoId": video_id})
     action = find(data, "updateDateTextAction") or {}
-    return {"views": int(value), **release_fields(action.get("dateText"))}
+    return {"views": exact_views(data), **release_fields(action.get("dateText"))}
 
 
 def video_record(video_id, player):
@@ -316,18 +327,23 @@ def channel_icon(meta, header):
     return "https:" + url if url.startswith("//") else url
 
 
-def channel_info(path, meta, context, token, header):
+def channel_info(path, meta, context, token, header, *, counts_only=False):
     about = find(browse(context, token), "aboutChannelViewModel")
     if not about:
         raise ValueError("Channel About panel unavailable")
     subs = about.get("subscriberCountText")
+    counts = {
+        "subscriber_count": count(subs) if subs else None,
+        "total_videos": count(about["videoCountText"]),
+    }
+    if counts_only:
+        return {"channel_id": meta["externalId"], **counts}
     return {
         "channel_id": meta["externalId"],
         "name": meta["title"],
         "url": SITE + path,
         "icon_url": channel_icon(meta, header),
-        "subscriber_count": count(subs) if subs else None,
-        "total_videos": count(about["videoCountText"]),
+        **counts,
     }
 
 
@@ -355,7 +371,7 @@ def is_videos_tab(tab):
     return tab.get("title") == "Videos" or urlsplit(url).path.rstrip("/").endswith("/videos")
 
 
-def discover(path, limit):
+def discover(path, limit, *, counts_only=False):
     try:
         data, context, meta, token = channel_header(fetch(path + "/videos?hl=en&gl=US"))
     except ValueError:
@@ -368,7 +384,7 @@ def discover(path, limit):
             and selected.get("title") in {"Home", "Shorts", "Live", "Playlists", "Posts"}):
         raise NoRegularVideos("No public regular Videos tab")
     items = selected.get("content", {}).get("richGridRenderer", {}).get("contents", [])
-    channel = channel_info(path, meta, context, token, data.get("header"))
+    channel = channel_info(path, meta, context, token, data.get("header"), counts_only=counts_only)
     del data
     if PAGE_SIZE < limit <= 100 or not is_videos:
         try:
