@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from cryptography.exceptions import InvalidTag
 from catalog_pipeline.artifact_crypto import transform
+from socials.description_match import DescriptionMatcher
 from socials.sync_plan import SteamGames, inventory_rows, prepare, read_plan, read_worker_plan, snapshot
 
 
@@ -112,6 +113,32 @@ class SyncPlanTests(unittest.TestCase):
             with self.subTest(bad=bad), patch.dict(sys.modules, {"socials.description_match": module}):
                 with self.assertRaises(ValueError):
                     self.create_plan()
+
+    def test_encrypted_plan_preserves_source_rarity(self):
+        shared = "apples branches forests vines"
+        unique = "orchard harvest vineyard strawberries pumpkins beehives windmill cornfield " \
+                 "cattle sunrise dusk plough crops livestock pasture stable"
+        self.rows[1]["description"] = shared
+        self.rows.insert(2, {"id": 201, "name": "Orchard", "description": unique + " " + shared})
+        self.rows[-1]["steam"] = 2
+        _, path, key = self.create_plan()
+        _, games, _ = read_worker_plan(path, key, "99")
+        self.assertEqual(games.profiles.anchor_counts, {432: 0, 201: 16})
+        matcher = DescriptionMatcher(games.profiles)
+        self.assertEqual(matcher.match("", shared), [])
+        self.assertEqual(matcher.match("", unique), [201])
+
+    def test_invalid_anchor_counts_rejected(self):
+        plan = dict(schema="socials-plan-v2", games=[[432, "Game"]], inventory={"/@example": []},
+                    expired={"/@example": []}, profiles=[[432, ["orchard"]]])
+        for bad in (None, {}, [], [1, 1], [True], ["1"], [-1], [2]):
+            with self.subTest(bad=bad), patch("socials.sync_plan._load", return_value=dict(plan, profile_anchors=bad)):
+                with self.assertRaises(ValueError):
+                    read_worker_plan(None, None, None)
+        del plan["profiles"]
+        with patch("socials.sync_plan._load", return_value=dict(plan, profile_anchors=[])):
+            with self.assertRaises(ValueError):
+                read_worker_plan(None, None, None)
 
     def test_worker_rejects_invalid_profile_shapes_and_foreign_ids(self):
         folder = Path(self.enterContext(TemporaryDirectory()))

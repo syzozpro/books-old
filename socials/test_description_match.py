@@ -37,6 +37,32 @@ class DescriptionMatchTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.matcher.match("Frostvale", text), [])
 
+    def test_watch_next_is_not_evidence_for_the_current_video(self):
+        extra = "magnetic locomotives\n• frostvale observatory"
+        current = "Jellyfish and saltwater caverns across the archipelago"
+        for heading in ("Watch Next: ", "🎮 WATCH NEXT：\n", "Watch next\n", "Watch Next ➡ "):
+            with self.subTest(heading=heading):
+                self.assertEqual(self.matcher.match("", heading + extra), [])
+                self.assertEqual(self.matcher.match("", current + "\n" + heading + extra), [200])
+
+    def test_repeated_hyphens_and_unclosed_markup(self):
+        text = "a-" * 5000 + "\n" + "[url" * 5000 + "\nmagnetic locomotives frostvale observatory"
+        self.assertEqual(self.matcher.match("", text), [100])
+
+    def test_compaction_never_makes_common_terms_rare(self):
+        shared = "apples branches forests vines"
+        unique = "orchard harvest vineyard strawberries pumpkins beehives windmill cornfield " \
+                 "cattle sunrise dusk plough crops livestock pasture stable"
+        profiles = compact_profiles({1: shared, 2: unique + " " + shared})
+        self.assertEqual(profiles.anchor_counts, {1: 0, 2: 16})
+        self.assertEqual(profiles[1], shared.split())
+        self.assertEqual(profiles[2], unique.split())
+        for source in (profiles, json.loads(json.dumps(profiles))):
+            matcher = DescriptionMatcher(source)
+            self.assertEqual(matcher.match("", shared), [])
+            self.assertEqual(matcher.match("", shared, {1}), [])
+            self.assertEqual(matcher.match("", unique), [2])
+
     def test_distinctive_terms_allow_rewording_and_ignore_title_cues(self):
         self.assertEqual(self.matcher.match("A cold morning",
             "Found the Observatory in FROSTVALE. These locomotives need magnetic coils!"), [100])

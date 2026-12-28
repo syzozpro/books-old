@@ -37,7 +37,7 @@ _LABELS = frozenset(
     "multiplayer online survival horror simulator battle royale chapter season "
     "what happened end over beginning early access release time day one "
     "benchmark finale boss coming soon return controller legendary inside control without "
-    "unboxing impressions days difficulty everything need if what".split())
+    "unboxing impressions days difficulty everything need if know dont minutes hours".split())
 _ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7",
           "viii": "8", "ix": "9", "x": "10"}
 
@@ -63,6 +63,7 @@ class SteamMatcher:
             (row["appid"], row["name"]) for row in games)
         self._ids = set()
         self._names = {}
+        self._literal = {}
         self._ambiguous = {}
         self._descriptions = None
         if getattr(games, "profiles", None):
@@ -75,6 +76,8 @@ class SteamMatcher:
                 raise ValueError("Invalid Steam game")
             self._ids.add(appid)
             normalized = _normalize(name)
+            if "|" in normalized or _METADATA.search(normalized):
+                self._literal[normalized] = _key(_WORDS.findall(normalized))
             frequency.update(set(_WORDS.findall(normalized)))
             # Join only catalog hyphens inside words (Middle-earth → MiddleEarth).
             # Never join arbitrary neighboring words or split arbitrary compounds.
@@ -93,8 +96,7 @@ class SteamMatcher:
         # A standalone word shared by many catalog titles ("From", "Iron")
         # is ambiguous without corroboration. Never test the surrounding words.
         self._common = set(getattr(games, "common_terms", ()))
-        if not self._common:
-            self._common = {w for w, count in frequency.items() if count > 5 and w in self._names}
+        self._common.update(w for w, count in frequency.items() if count > 5 and w in self._names)
 
     def match(self, title, description=""):
         """Explicit Steam IDs take priority over a name anywhere in the title."""
@@ -102,13 +104,20 @@ class SteamMatcher:
                                if (appid := int(m[1])) in self._ids)
         if linked:
             return list(linked)
-        text = _METADATA.sub(" | ", _normalize(title or ""))
-        names = self._mentions(text)
+        normalized = _normalize(title or "").strip()
+        literal = self._literal.get(normalized)
+        if literal and literal not in self._ambiguous and " " in literal:
+            return [self._names[literal]]
+        text = _METADATA.sub(" | ", normalized)
+        rejected = set()
+        names = self._mentions(text, rejected)
         # Limit spelling tolerance to accidental key repeats in a multi-word
         # name. Never let a correction displace a literal name of equal length.
         if _EXCESS.search(text) and not any(" " in name for name in names):
             corrected = self._mentions(_WORDS.sub(
-                lambda m: m[0] if m[0] in _ROMAN else _EXCESS.sub(r"\1\1", m[0]), text))
+                lambda m: m[0] if m[0] in _ROMAN else _EXCESS.sub(r"\1\1", m[0]), text), rejected,
+                repeated={_EXCESS.sub(r"\1\1", w) for w in _WORDS.findall(text)
+                          if w not in _ROMAN and _EXCESS.search(w)})
             if any(" " in name for name in corrected):
                 names = corrected
         ids = [self._names[name] for name in names if name not in self._ambiguous
@@ -117,10 +126,11 @@ class SteamMatcher:
             return list(dict.fromkeys(ids))
         if self._descriptions and description:
             choices = set().union(*(self._ambiguous[name] for name in names if name in self._ambiguous))
-            return self._descriptions.match(title or "", description, choices or None)
+            result = self._descriptions.match(title or "", description, choices or None)
+            return [appid for appid in result if appid not in rejected]
         return []
 
-    def _mentions(self, text):
+    def _mentions(self, text, rejected, repeated=()):
         tokens = list(_WORDS.finditer(text))
         words = [t[0] for t in tokens]
         # Consider only lengths of names that start with the current word.
@@ -132,6 +142,11 @@ class SteamMatcher:
                     continue
                 phrase = words[start:end]
                 key = _key(phrase)
+                # Only on a repaired repeated letter, allow a missing plural
+                # ending on the same word, never replace a real singular title.
+                if (repeated and key not in self._names and size > 1 and
+                        phrase[-1] in repeated and len(phrase[-1]) >= 6 and not key.endswith("s")):
+                    key += "s"
                 if key not in self._names:
                     continue
                 if (sum(map(len, phrase)) < 4 or
@@ -145,6 +160,7 @@ class SteamMatcher:
                 if end < len(words) and _NEXT_VERSION.fullmatch(words[end]):
                     gap = text[tokens[end - 1].end():tokens[end].start()]
                     if not _BREAK.search(gap) and "#" not in gap:
+                        rejected.update(self._ambiguous.get(key, (self._names[key],)))
                         continue
                 hits.append((-size, start, key))
         claimed = set()

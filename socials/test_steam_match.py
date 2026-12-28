@@ -79,6 +79,19 @@ class SteamMatchTest(unittest.TestCase):
                 self.assertEqual(match(title, "Steam App ID: 5"), [5])
         self.assertEqual(match("Dirt Township"), [])
         self.assertEqual(match("The long desert drive"), [])
+        self.assertEqual(SteamMatcher({4534960: "Dear Passengers"}).match(
+            "i played dear passsenger"), [4534960])
+
+    def test_catalog_separator_and_rejected_sequel(self):
+        from socials.sync_plan import SteamGames
+        games = SteamGames()
+        games.update({1: "The Ghost", 2: "The Ghost Train | 幽霊列車", 3: "Portal"})
+        games.profiles = {3: ["observatory", "harbor", "bicameral", "starlight"]}
+        matcher = SteamMatcher(games)
+        self.assertEqual(matcher.match("The Ghost Train | 幽霊列車"), [2])
+        terms = "Observatory harbor bicameral starlight"
+        self.assertEqual(matcher.match("Secret test", terms), [3])
+        self.assertEqual(matcher.match("Portal 3", terms), [])
 
     def test_catalog_word_collisions_do_not_displace_game(self):
         games = {1: "Iron", 2: "Dirt Town", **{i: f"Iron Fortress {i}" for i in range(3, 10)}}

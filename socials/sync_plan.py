@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from catalog_pipeline.artifact_crypto import transform
 from socials.collect_channel import channel_path
+from socials.description_match import DescriptionProfiles
 from socials.inventory import checked_id, known_ids
 
 
@@ -140,7 +141,7 @@ def read_worker_plan(source, key, run_id):
 
 
 def _worker_data(plan):
-    if (set(plan) - {"profiles", "common_terms"} != {"schema", "games", "inventory", "expired"}
+    if (set(plan) - {"profiles", "profile_anchors", "common_terms"} != {"schema", "games", "inventory", "expired"}
             or plan["schema"] != "socials-plan-v2"
             or not isinstance(plan["games"], list) or not plan["games"]):
         raise ValueError("Missing worker catalog")
@@ -155,6 +156,10 @@ def _worker_data(plan):
         if not isinstance(plan["profiles"], list):
             raise ValueError("Invalid Steam profiles")
         games.profiles = checked_profiles(plan["profiles"], games)
+    if "profile_anchors" in plan:
+        if "profiles" not in plan:
+            raise ValueError("Missing Steam profiles for anchor counts")
+        games.profiles = DescriptionProfiles(games.profiles, plan["profile_anchors"])
     inventory, expired = plan["inventory"], plan["expired"]
     if (not isinstance(inventory, dict) or not inventory or not isinstance(expired, dict)
             or inventory.keys() != expired.keys()
@@ -182,6 +187,8 @@ def prepare(source, tag, key, run_id, target):
             if not isinstance(profiles, dict):
                 raise ValueError("Invalid Steam profiles")
             plan["profiles"] = list(checked_profiles(profiles.items(), descriptions).items())
+            if isinstance(profiles, DescriptionProfiles):
+                plan["profile_anchors"] = [profiles.anchor_counts[i] for i in profiles]
             del descriptions, profiles
         with gzip.open(path, "wt", encoding="utf8") as stream:
             json.dump(plan, stream, separators=(",", ":"), ensure_ascii=False)
