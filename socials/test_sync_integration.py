@@ -13,11 +13,42 @@ import requests
 
 from catalog_pipeline.artifact_crypto import transform
 from socials import collect_channel as yt, full_test, sync_plan, verify_sync
-from socials.test_incremental import NEW, KNOWN, OLDER
+from socials.steam_match import SteamMatcher
+from socials.test_incremental import NEW, KNOWN, OLDER, card
 from socials.test_steam_collection import player
 
 
+EXACT, ESTIMATED, INCOMPLETE = "new00000002", "new00000003", "new00000004"
+
+
+def metadata(vid):
+    primary = dict(title=dict(runs=[dict(text="Original title")]),
+                   viewCount=dict(videoViewCountRenderer=dict(originalViewCount="17")))
+    if vid == EXACT:
+        primary["dateText"] = dict(simpleText="2026-12-23")
+    elif vid == ESTIMATED:
+        primary["dateText"] = dict(simpleText="4 hours ago")
+    elif vid == INCOMPLETE:
+        primary["dateText"] = dict(simpleText="3 months ago")
+    private = "Description stays private"
+    endpoint = dict(urlEndpoint=dict(url="https://store.steampowered.com/app/41111/"))
+    description = dict(content=private + " link", commandRuns=[
+        dict(startIndex=len(private) + 1, length=4, onTap=dict(innertubeCommand=endpoint))])
+    items = [dict(videoPrimaryInfoRenderer=primary),
+             dict(videoSecondaryInfoRenderer=dict(attributedDescription=description))]
+    return dict(currentVideoEndpoint=dict(watchEndpoint=dict(videoId=vid)),
+                contents=dict(twoColumnWatchNextResults=dict(results=dict(results=dict(contents=items)))))
+
+
 class SyncIntegrationTest(unittest.TestCase):
+    def test_verifier_requires_complete_dates_or_explicit_null(self):
+        video = dict(card(NEW), views=0, steam_appids=[])
+        verify_sync.check_new(dict(video, release_date=None), {})
+        for fields in ({}, {"release_date": "2026-12"}, {"release_date": "2026-02-30"},
+                       {"release_date": "4 hours ago"}, {"release_date": None, "release_date_estimated": True}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                verify_sync.check_new({**video, **fields}, {})
+
     def test_snapshot_to_host_with_date_and_count_retries(self):
         self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
         self.enterContext(patch.object(full_test, "sleep"))
@@ -45,27 +76,27 @@ class SyncIntegrationTest(unittest.TestCase):
             response.status_code = 200
             if path.startswith("/@private/videos?"):
                 items = [dict(richItemRenderer=dict(content=dict(videoRenderer=dict(videoId=vid))))
-                         for vid in (NEW, KNOWN, OLDER)]
+                         for vid in (NEW, EXACT, ESTIMATED, INCOMPLETE, KNOWN, OLDER)]
                 tab = dict(title="Videos", selected=True, content=dict(richGridRenderer=dict(contents=items)))
                 data = dict(metadata=dict(channelMetadataRenderer=dict(externalId="UC" + "X" * 22)),
                             header=dict(continuationCommand=dict(token="about")),
                             contents=dict(twoColumnBrowseResultsRenderer=dict(tabs=[dict(tabRenderer=tab)])))
                 body = 'ytInitialData = ' + json.dumps(data) + '; "INNERTUBE_CONTEXT":{}'
             elif path.startswith("/youtubei/v1/browse?"):
-                body = json.dumps(dict(aboutChannelViewModel=dict(videoCountText="3 videos")))
+                body = json.dumps(dict(aboutChannelViewModel=dict(videoCountText="6 videos")))
             elif path.startswith("/playlist?"):
                 response.status_code, body = 404, ""
-            elif path == yt.VIDEO_WITH_DESCRIPTION:
-                data = player(NEW, "Original title", "https://store.steampowered.com/app/41111/")
-                del data["microformat"]
-                body = json.dumps(data)
-            elif path.startswith("/watch?v=" + NEW):
-                data = player(NEW, "Unrelated updated title", "")
+            elif path == yt.VIDEO_METADATA:
+                body = json.dumps(metadata(payload["videoId"]))
+            elif path.startswith(("/watch?v=" + NEW, "/watch?v=" + INCOMPLETE)):
+                vid = NEW if path.startswith("/watch?v=" + NEW) else INCOMPLETE
+                data = player(vid, "Unrelated updated title", "")
                 data["videoDetails"]["viewCount"] = "222"
                 body = "ytInitialPlayerResponse = " + json.dumps(data)
             elif path == yt.VIDEO_VIEWS:
                 if os.environ["ROUND"] == "0":
                     response.status_code, body = 429, ""
+                    response.headers["Retry-After"] = "60"
                 else:
                     body = json.dumps(dict(viewCountEntity=dict(viewCountNumber="0")))
             else:
@@ -88,8 +119,12 @@ class SyncIntegrationTest(unittest.TestCase):
                 data.replace(folder / data)
                 if not report["retry"]:
                     break
-        self.assertEqual([vid for _, vid in calls if vid], [NEW, KNOWN, KNOWN])
+        self.assertTrue(yt.VIDEO_METADATA.startswith("/youtubei/v1/next?"))
+        self.assertEqual([(path, vid) for path, vid in calls if vid],
+                         [(yt.VIDEO_METADATA, vid) for vid in (NEW, EXACT, ESTIMATED, INCOMPLETE)]
+                         + [(yt.VIDEO_VIEWS, KNOWN)] * 2)
         self.assertEqual(sum(path.startswith("/watch?v=" + NEW) for path, _ in calls), 1)
+        self.assertEqual(sum(path.startswith("/watch?v=" + INCOMPLETE) for path, _ in calls), 1)
         self.assertNotIn(OLDER, str(calls))
 
         # Only an earlier attempt's unused trailing retry may be ignored.
@@ -106,16 +141,49 @@ class SyncIntegrationTest(unittest.TestCase):
         verify_sync.main()
         report = json.loads(Path("summary.json").read_bytes())
         self.assertEqual(report["retry_jobs"], 1)
-        self.assertEqual(report["primary"]["missing_dates"], 1)
+        self.assertEqual(report["primary"]["missing_dates"], 2)
+        self.assertEqual(report["primary"]["dated"], 2)
+        self.assertEqual(report["primary"]["estimated_dates"], 1)
         self.assertEqual(report["totals"]["missing_dates"], 0)
+        self.assertEqual(report["totals"]["dated"], 4)
+        self.assertEqual(report["totals"]["estimated_dates"], 1)
         self.assertEqual(report["totals"]["complete"], 1)
         transform("sync.enc", "sync.gz", key, "socials/output/" + run, decrypt=True)
         with gzip.open("sync.gz") as stream:
             header, record, footer = map(json.loads, stream)
         self.assertEqual(header, dict(schema="socials-output-v1", run_id=run, run_attempt=2, input_tag=tag))
-        self.assertEqual(footer, dict(channels=1, new=1, refreshed=1))
-        new, refresh = record["videos"]
+        self.assertEqual(footer, dict(channels=1, new=4, refreshed=1))
+        new, exact, estimated, repaired, refresh = record["videos"]
         self.assertEqual((new["title"], new["views"], new["release_date"], new["steam_appids"]),
                          ("Original title", 17, "2026-12-24", [41111]))
+        self.assertEqual(exact["release_date"], "2026-12-23")
+        self.assertNotIn("release_date_estimated", exact)
+        self.assertIs(estimated["release_date_estimated"], True)
+        self.assertRegex(estimated["release_date"], r"^\d{4}-\d\d-\d\d$")
+        self.assertEqual(repaired["release_date"], "2026-12-24")
+        self.assertNotIn("release_date_estimated", repaired)
         self.assertEqual(refresh, dict(video_id=KNOWN, views=0))
         self.assertNotIn("@private", logs.getvalue() + Path("step.md").read_text())
+        self.assertNotIn("Description stays private", json.dumps(record) + logs.getvalue())
+
+    def test_metadata_refusal_stops_immediately_and_only_rate_limit_is_deferred(self):
+        for status in (401, 403, 429):
+            with self.subTest(status=status):
+                sample = full_test.Sample("/@private", [], matcher=SteamMatcher({41111: "Marble Forest"}))
+                sample.channel = dict(subscriber_count=None, total_videos=1)
+                sample.rows, sample.source = [dict(video_id=NEW)], "videos"
+                sample.context, sample.discovered = {}, 1
+                response = requests.Response()
+                response.status_code = status
+                response.headers["Retry-After"] = "60"
+                with patch.object(requests.Session, "request", return_value=response) as fetch, \
+                     patch.object(full_test, "time", return_value=1000):
+                    sample.collect()
+                self.assertEqual(fetch.call_count, 1)
+                self.assertEqual(fetch.call_args.args[1], yt.SITE + yt.VIDEO_METADATA)
+                self.assertEqual(sample.errors, {NEW: f"http_{status}"})
+                restored = full_test.Sample.restore(sample.record(), [])
+                self.assertEqual(sample.needs_retry(), status == 429)
+                self.assertEqual(restored.needs_retry(), status == 429)
+                if status == 429:
+                    self.assertEqual(restored.retry_after, 1060)

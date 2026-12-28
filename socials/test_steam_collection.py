@@ -31,10 +31,52 @@ def player(vid, title, description):
             }, "microformat": {"playerMicroformatRenderer": {"publishDate": "2026-12-24"}}}
 
 
+def metadata(vid, title, description):
+    return {"currentVideoEndpoint": {"watchEndpoint": {"videoId": vid}}, "contents": {
+        "videoPrimaryInfoRenderer": {"title": {"runs": [{"text": title}]},
+                                     "dateText": {"simpleText": "Dec 24, 2026"},
+                                     "viewCount": {"videoViewCountRenderer": {"originalViewCount": "17"}}},
+        "videoSecondaryInfoRenderer": {"attributedDescription": {"content": description}}}}
+
+
 class SteamCollectionTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("requests.Session.request", side_effect=AssertionError("offline")))
         self.matcher = SteamMatcher(GAMES)
+
+    def test_metadata_preserves_appid_and_link_order_after_emoji(self):
+        prefix = "🎮 Steam App ID: 41111\n"
+        label = "https://store.steampowered.com/app/52..."
+        item = metadata(NEW, "No title match", prefix + label)
+        primary = item["contents"]["videoPrimaryInfoRenderer"]
+        primary["viewCount"]["videoViewCountRenderer"]["originalViewCount"] = "0"
+        description = item["contents"]["videoSecondaryInfoRenderer"]["attributedDescription"]
+        description["commandRuns"] = [{
+            "startIndex": len(prefix.encode("utf-16-le")) // 2, "length": len(label),
+            "onTap": {"innertubeCommand": {"urlEndpoint": {
+                "url": "/redirect?q=https%3A%2F%2Fstore.steampowered.com%2Fapp%2F52222"}}}}]
+        row = {"video_id": NEW, "thumbnail_url": "https://i.ytimg.com/playlist.jpg"}
+        with patch.object(yt, "fetch", return_value=item) as fetch:
+            video = yt.enrich(row, {}, matcher=self.matcher)
+        fetch.assert_called_once_with(yt.VIDEO_METADATA, {"context": {}, "videoId": NEW})
+        self.assertEqual(video["steam_appids"], [41111, 52222])
+        self.assertEqual(video["thumbnail_url"], row["thumbnail_url"])
+        self.assertEqual(video["views"], 0)
+        self.assertNotIn("description", json.dumps(video))
+
+    def test_player_only_for_missing_exact_metadata(self):
+        item = metadata(NEW, "Marble Forest", "Steam App ID: 52222")
+        item["contents"]["videoPrimaryInfoRenderer"]["viewCount"] = {"simpleText": "1.2K"}
+        with patch.object(yt, "fetch", side_effect=[item, player(NEW, "Marble Forest", "")]) as fetch:
+            video = yt.enrich({"video_id": NEW}, {}, matcher=self.matcher)
+        self.assertEqual([c.args[0] for c in fetch.call_args_list],
+                         [yt.VIDEO_METADATA, yt.VIDEO_WITH_DESCRIPTION])
+        self.assertEqual(video["views"], 17)
+        self.assertEqual(video["steam_appids"], [52222])
+        with patch.object(yt, "fetch", return_value=item) as fetch:
+            with self.assertRaises(ValueError):
+                yt.enrich({"video_id": SECOND}, {}, matcher=self.matcher)
+        self.assertEqual(fetch.call_count, 1)
 
     def test_worker_plan_mixed_results_and_retry(self):
         self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
@@ -50,9 +92,9 @@ class SteamCollectionTest(unittest.TestCase):
                            inventory={PATH: [KNOWN]}, expired={PATH: [OLDER]}), out)
         transform("plan.gz", "input/channels.enc", key, "socials/plan/711")
         fetch = self.enterContext(patch.object(yt, "fetch", side_effect=[
-            player(NEW, "Marble Forest", SECRET_TEXT + "\nhttps://store.steampowered.com/app/52222/"),
-            player(SECOND, "Marble Forest - Gameplay", "Clockwork Garden"),
-            player(THIRD, "An unrelated upload", "Marble Forest"),
+            metadata(NEW, "Marble Forest", SECRET_TEXT + "\nhttps://store.steampowered.com/app/52222/"),
+            metadata(SECOND, "Marble Forest - Gameplay", "Clockwork Garden"),
+            metadata(THIRD, "An unrelated upload", "Marble Forest"),
             requests.Timeout(), {"viewCountEntity": {"viewCountNumber": "0"}},
         ]))
         logs = self.enterContext(redirect_stdout(StringIO()))
@@ -74,7 +116,7 @@ class SteamCollectionTest(unittest.TestCase):
             Path("results-0.enc").replace("previous/results-0.enc")
         self.assertEqual(record["videos"][-1], {"video_id": KNOWN, "views": 0})
         self.assertEqual([c.args[0] for c in fetch.call_args_list],
-                         [yt.VIDEO_WITH_DESCRIPTION] * 3 + [yt.VIDEO_VIEWS] * 2)
+                         [yt.VIDEO_METADATA] * 3 + [yt.VIDEO_VIEWS] * 2)
         self.assertEqual([c.args[1]["videoId"] for c in fetch.call_args_list],
                          [NEW, SECOND, THIRD, KNOWN, KNOWN])
 
@@ -120,8 +162,8 @@ class SteamCollectionTest(unittest.TestCase):
     def test_date_retries_do_not_move_observation_across_utc_midnight(self):
         first = "2026-12-24T23:59:45+00:00"
         later = "2026-12-25T00:10:00+00:00"
-        item = player(NEW, "Marble Forest", "")
-        del item["microformat"]
+        item = metadata(NEW, "Marble Forest", "")
+        del item["contents"]["videoPrimaryInfoRenderer"]["dateText"]
         sample = batch.Sample(PATH, [], matcher=self.matcher)
         with patch.object(batch, "datetime") as clock, \
              patch.object(batch, "discover", return_value=playlist(NEW)), \

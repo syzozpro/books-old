@@ -22,7 +22,8 @@ from socials.inventory import split_videos
 
 RETRY_PASSES = 3
 RETRY_SECONDS = 5
-BLOCKED = {"http_403", "http_429"}
+REFUSED = {"http_401", "http_403"}
+BLOCKED = REFUSED | {"http_429"}
 SKIPPED = "no_regular_videos"
 PERMANENT = {"http_404", "http_410", SKIPPED}
 
@@ -57,12 +58,15 @@ class Sample:
         self.videos = {}
         self.errors = {}
         self.error = self.blocked = None
+        self.refused = None
         self.retry_after = 0
 
     def failure(self, exc):
         code = reason(exc)
         if code in BLOCKED:
             self.blocked = code
+        if self.incremental and code in REFUSED:
+            self.refused = code
         if isinstance(exc, requests.HTTPError) and exc.response is not None:
             try:
                 delay = Retry().get_retry_after(exc.response)
@@ -91,6 +95,9 @@ class Sample:
     @classmethod
     def restore(cls, record, known=None, *, expired=(), matcher=None):
         item = cls(record["path"], known, expired=expired, matcher=matcher)
+        item.refused = record.get("refused")
+        if item.refused is not None and item.refused not in REFUSED:
+            raise ValueError("Invalid refusal checkpoint")
         item.retry_after = record.get("retry_after", 0)
         item.error = record.get("error") or record.get("skipped")
         if item.error:
@@ -123,6 +130,8 @@ class Sample:
         return item
 
     def collect(self):
+        if self.refused:
+            return
         self.blocked = self.error = None
         if self.channel is None:
             try:
@@ -152,7 +161,7 @@ class Sample:
                 if previous is None:
                     self.errors.setdefault(vid, "deferred_" + self.blocked)
                 continue
-            if vid in self.known and self.context is None:
+            if previous is None and self.context is None and (vid in self.known or self.matcher is not None):
                 if context_error is None:
                     try:
                         self.context = discover(self.path, 100, counts_only=True)[1]
@@ -187,6 +196,8 @@ class Sample:
             self.collected_at = datetime.now(timezone.utc).isoformat()
 
     def needs_retry(self):
+        if self.refused:
+            return False
         if self.error:
             return self.error not in PERMANENT
         return (any(code not in PERMANENT for code in self.errors.values())
@@ -194,6 +205,8 @@ class Sample:
 
     def record(self):
         out = self._record()
+        if self.refused:
+            out["refused"] = self.refused
         if self.retry_after:
             out["retry_after"] = self.retry_after
         if self.errors:

@@ -28,6 +28,13 @@ PAGE_SIZE = 30
 VIDEO_DETAILS = ("/youtubei/v1/player?prettyPrint=false&fields=videoDetails(videoId,title,viewCount,thumbnail),"
                  "microformat/playerMicroformatRenderer/publishDate")
 VIDEO_WITH_DESCRIPTION = VIDEO_DETAILS.replace("viewCount,thumbnail", "viewCount,thumbnail,shortDescription")
+VIDEO_METADATA = (
+    "/youtubei/v1/next?prettyPrint=false&fields=currentVideoEndpoint/watchEndpoint/videoId,"
+    "contents/twoColumnWatchNextResults/results/results/contents("
+    "videoPrimaryInfoRenderer(title,viewCount/videoViewCountRenderer/originalViewCount,dateText),"
+    "videoSecondaryInfoRenderer/attributedDescription(content,commandRuns("
+    "startIndex,length,onTap/innertubeCommand/urlEndpoint/url)))"
+)
 METADATA_QUERY = "/youtubei/v1/updated_metadata?prettyPrint=false&fields="
 VIEW_FIELDS = ("frameworkUpdates/entityBatchUpdate/mutations/payload/"
                "viewCountEntity(viewCountNumber,unlabeledViewCountValue)")
@@ -279,22 +286,67 @@ def player_description(video_id, player):
 
 
 def description_links(contents):
-    # Watch pages abbreviate visible URLs (even in the middle of an app ID).
-    # Use the author's actual link targets. Never follow redirects.
+    # Replace shortened links in the author's text, preserving the order of
+    # Steam links and explicit AppIDs. The range offsets count UTF-16 units.
     secondary = find(contents, "videoSecondaryInfoRenderer") or {}
     description = secondary.get("attributedDescription") or {}
-    links = []
+    text = (description.get("content") or "").encode("utf-16-le")
+    chunks, extra = [], []
+    cursor = 0
     for run in description.get("commandRuns", []):
         endpoint = find(run, "urlEndpoint") or {}
         url = endpoint.get("url") or ""
+        if not url:
+            continue
         try:
             parts = urlsplit(url)
+            # Decode the target locally. Never follow the redirect.
             if parts.path == "/redirect" and parts.netloc in ("", "www.youtube.com", "youtube.com"):
                 url = parse_qs(parts.query).get("q", [""])[0]
         except ValueError:
             continue
-        links.append(url)
-    return "\n".join(links)
+        start, length = run.get("startIndex", 0), run.get("length")
+        if (type(start) is int and type(length) is int and length > 0
+                and cursor <= 2 * start < 2 * (start + length) <= len(text)):
+            chunks.extend((text[cursor:2 * start].decode("utf-16-le", "replace"), url))
+            cursor = 2 * (start + length)
+        else:
+            extra.append(url)
+    chunks.append(text[cursor:].decode("utf-16-le", "replace"))
+    return "\n".join(chunks + extra)
+
+
+def new_video_metadata(row, context, matcher):
+    """Read public metadata only. Transport errors go directly to the job scheduler."""
+    vid = row["video_id"]
+    payload = {"context": context, "videoId": vid}
+    data = fetch(VIDEO_METADATA, payload)
+    current = data.get("currentVideoEndpoint", {}).get("watchEndpoint", {}).get("videoId")
+    if current != vid:
+        raise ValueError("Missing or mismatched video identity")
+    contents = data.get("contents")
+    primary = find(contents, "videoPrimaryInfoRenderer") or {}
+    title = date_text(primary.get("title")) or row.get("title")
+    counter = find(primary, "videoViewCountRenderer") or {}
+    views = str(counter.get("originalViewCount", ""))
+    description = description_links(contents)
+    dates = release_fields(primary.get("dateText"))
+    if not title or not re.fullmatch(r"[0-9]+", views):
+        # A valid metadata response can lack an exact counter. Never substitute
+        # a rounded listing value or issue this fallback on HTTP errors.
+        player = fetch(VIDEO_WITH_DESCRIPTION, payload)
+        video = video_record(vid, player)
+        description = player_description(vid, player) or description
+        if not video["release_date"]:
+            video.update(dates)
+    else:
+        video = {"video_id": vid, "title": title, "views": int(views), **dates,
+                 "thumbnail_url": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                 "video_url": f"{SITE}/watch?v={vid}"}
+    if row.get("thumbnail_url"):
+        video["thumbnail_url"] = row["thumbnail_url"]
+    video["steam_appids"] = matcher.match(video["title"], description)
+    return video
 
 
 def watch_record(video_id, html, *, matcher=None, description=""):
@@ -450,9 +502,7 @@ def discover(path, limit, *, counts_only=False):
 def enrich(row, context, watch_only=False, *, date_error=None, matcher=None):
     vid = row["video_id"]
     if matcher is not None:
-        # Fetch details, description, exact views and date together on first sight.
-        # The description is consumed by the matcher and never added to the record.
-        return video_info(vid, context, watch_only=context is None, matcher=matcher)
+        return new_video_metadata(row, context, matcher)
     if "title" in row and not watch_only:
         try:
             stats = video_stats(vid, context)
