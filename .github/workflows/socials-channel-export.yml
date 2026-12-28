@@ -1,0 +1,57 @@
+name: Socials default channel export
+on:
+  workflow_dispatch:
+    inputs:
+      collection_run:
+        description: Successful full Socials collection run ID
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  export:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Verify source run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.collection_run }}
+        run: |
+          [[ "$RUN" =~ ^[1-9][0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" | jq -e '
+            .path == ".github/workflows/socials-full-test.yml" and
+            .head_branch == "main" and .conclusion == "success"'
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            socials
+            catalog_pipeline
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --quiet requests==2.33.1 cryptography==46.0.7
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.collection_run }}
+          pattern: socials-pass-*-slot-*
+          path: passes
+      - name: Package default channel metadata only
+        env:
+          SOURCE_RUN: ${{ inputs.collection_run }}
+          BENCH_KEY: ${{ secrets.SOCIALS_TEST_ZPTPJI_01 }}
+          STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
+        run: python -m socials.channel_export
+      - uses: actions/upload-artifact@v7
+        with:
+          name: socials-youtube-channels
+          path: channels.enc
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
