@@ -334,10 +334,19 @@ def enrich(row, context, watch_only=False):
     vid = row["video_id"]
     if "title" in row and not watch_only:
         try:
-            return {**row, **video_stats(vid, context)}
+            stats = video_stats(vid, context)
         except ValueError:
             # A rounded listing value is never a substitute for a reading.
             watch_only = True
+        else:
+            # Recent uploads can show only a relative age in the compact response.
+            # Keep the exact counter even if the watch page lacks a publication date.
+            if not stats["release_date"]:
+                try:
+                    stats["release_date"] = video_info(vid, context, watch_only=True)["release_date"]
+                except (ValueError, requests.RequestException):
+                    pass
+            return {**row, **stats}
     return video_info(vid, context, watch_only)
 
 
