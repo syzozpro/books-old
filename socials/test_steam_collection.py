@@ -40,6 +40,24 @@ def metadata(vid, title, description):
 
 
 class SteamCollectionTest(unittest.TestCase):
+    def test_known_counter_only_fallback_verifies_zero_and_identity(self):
+        for raw, expected in (("0", 0), (0, 0), ("1245", 1245), ("1.2K", None), (None, None)):
+            second = metadata(KNOWN, "unused", "")
+            second["contents"]["videoPrimaryInfoRenderer"]["viewCount"]["videoViewCountRenderer"]["originalViewCount"] = raw
+            with patch.object(yt, "fetch", side_effect=[{}, second]) as fetch:
+                if expected is None:
+                    with self.assertRaises(ValueError):
+                        yt.video_views(KNOWN, {})
+                else:
+                    self.assertEqual(yt.video_views(KNOWN, {}), expected)
+                self.assertEqual([c.args[0] for c in fetch.call_args_list], [yt.VIDEO_VIEWS, yt.VIDEO_COUNTER])
+        with patch.object(yt, "fetch", side_effect=[{}, metadata(NEW, "", "")]), self.assertRaises(ValueError):
+            yt.video_views(KNOWN, {})
+        with patch.object(yt, "fetch", side_effect=requests.HTTPError()) as fetch:
+            with self.assertRaises(requests.HTTPError):
+                yt.video_views(KNOWN, {})
+            fetch.assert_called_once()
+
     def setUp(self):
         self.enterContext(patch("requests.Session.request", side_effect=AssertionError("offline")))
         self.matcher = SteamMatcher(GAMES)

@@ -41,6 +41,11 @@ VIEW_FIELDS = ("frameworkUpdates/entityBatchUpdate/mutations/payload/"
 VIDEO_DATE = METADATA_QUERY + "actions/updateDateTextAction/dateText"
 VIDEO_STATS = VIDEO_DATE + "," + VIEW_FIELDS
 VIDEO_VIEWS = METADATA_QUERY + VIEW_FIELDS
+VIDEO_COUNTER = (
+    "/youtubei/v1/next?prettyPrint=false&fields=currentVideoEndpoint/watchEndpoint/videoId,"
+    "contents/twoColumnWatchNextResults/results/results/contents/"
+    "videoPrimaryInfoRenderer/viewCount/videoViewCountRenderer/originalViewCount"
+)
 PAGE_FIELDS = (
     "onResponseReceivedActions/appendContinuationItemsAction/continuationItems("
     "richItemRenderer/content(lockupViewModel/contentId,videoRenderer/videoId),"
@@ -253,8 +258,21 @@ def exact_views(data):
 
 
 def video_views(video_id, context):
-    """Read only the exact counter. Leave missing readings for the caller to retry."""
-    return exact_views(fetch(VIDEO_VIEWS, {"context": context, "videoId": video_id}))
+    """The quick counter can be absent even on a public zero-view video."""
+    payload = {"context": context, "videoId": video_id}
+    data = fetch(VIDEO_VIEWS, payload)
+    try:
+        return exact_views(data)
+    except ValueError:
+        # Only a successful response with no exact count reaches this path.
+        # Neither request includes titles, descriptions or thumbnail data.
+        extra = fetch(VIDEO_COUNTER, payload)
+        current = extra.get("currentVideoEndpoint", {}).get("watchEndpoint", {}).get("videoId")
+        primary = find(extra.get("contents"), "videoPrimaryInfoRenderer")
+        count = (find(primary, "videoViewCountRenderer") or {}).get("originalViewCount")
+        if current != video_id or not re.fullmatch(r"[0-9]+", str(count)):
+            raise ValueError("No confirmed counter for requested video") from None
+        return int(count)
 
 
 def video_date(video_id, context):
