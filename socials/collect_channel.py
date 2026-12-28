@@ -144,14 +144,32 @@ def video_record(video_id, player):
     }
 
 
-def video_info(video_id, context):
+def watch_record(video_id, html):
     try:
-        player = fetch(VIDEO_DETAILS, {"context": context, "videoId": video_id})
-        return video_record(video_id, player)
-    except ValueError:
-        # Incomplete metadata must never become a zero or a rounded view count.
-        html = fetch("/watch?v=" + video_id + "&hl=en&gl=US")
         return video_record(video_id, embedded(html, r"var ytInitialPlayerResponse\s*="))
+    except ValueError:
+        # The public view counter can be present even without player details.
+        data = embedded(html, r"var ytInitialData\s*=")
+        current = data.get("currentVideoEndpoint", {}).get("watchEndpoint", {}).get("videoId")
+        primary = find(data.get("contents"), "videoPrimaryInfoRenderer") or {}
+        counter = find(primary, "videoViewCountRenderer") or {}
+        title = "".join(run["text"] for run in primary.get("title", {}).get("runs", []))
+        views = str(counter.get("originalViewCount", ""))
+        if current != video_id or not title or not views.isdigit():
+            raise ValueError(f"Missing exact public metadata for {video_id}") from None
+        return {"video_id": video_id, "title": title, "views": int(views),
+                "thumbnail_url": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                "video_url": f"{SITE}/watch?v={video_id}"}
+
+
+def video_info(video_id, context, watch_only=False):
+    if not watch_only:
+        try:
+            player = fetch(VIDEO_DETAILS, {"context": context, "videoId": video_id})
+            return video_record(video_id, player)
+        except ValueError:
+            pass
+    return watch_record(video_id, fetch("/watch?v=" + video_id + "&hl=en&gl=US"))
 
 
 def channel_info(path, meta, context, token):
@@ -168,7 +186,7 @@ def channel_info(path, meta, context, token):
     }
 
 
-def collect_channel(path, limit, pool, window):
+def collect_channel(path, limit, pool, window, watch_only=False):
     html = pool.submit(fetch, path + "/videos?hl=en&gl=US").result()
     data = embedded(html, r"var ytInitialData\s*=")
     context = embedded(html, r'"INNERTUBE_CONTEXT":')
@@ -188,7 +206,7 @@ def collect_channel(path, limit, pool, window):
         for vid in latest_ids(items, context, limit, pool):
             if len(pending) >= window:
                 videos.append(pending.popleft().result())
-            pending.append(pool.submit(video_info, vid, context))
+            pending.append(pool.submit(video_info, vid, context, watch_only))
         channel = info.result()
         if not pending:
             raise ValueError("No public video entries found")
@@ -241,7 +259,7 @@ def save_channel(path, result):
     return output
 
 
-def run_batch(paths, limit, channels, workers):
+def run_batch(paths, limit, channels, workers, watch_only=False):
     active = min(len(paths), channels, workers)
     if not active:
         return 0
@@ -258,7 +276,8 @@ def run_batch(paths, limit, channels, workers):
                 path = next(remaining, None)
                 if path is None:
                     break
-                running[coordinators.submit(collect_channel, path, limit, pool, window)] = path
+                job = coordinators.submit(collect_channel, path, limit, pool, window, watch_only)
+                running[job] = path
             if not running:
                 break
             completed, _ = wait(running, return_when=FIRST_COMPLETED)
@@ -284,6 +303,7 @@ def main():
     source.add_argument("--paste", action="store_true", help="Paste channels, then enter a blank line")
     source.add_argument("--file", type=Path, help="Text file containing channel links or handles")
     parser.add_argument("--limit", type=int, default=100, help="Videos per channel (default 100)")
+    parser.add_argument("--watch-only", action="store_true", help="Read video details from public watch pages")
     parser.add_argument("--parallel", type=int, default=CHANNELS_PER_JOB, help="Concurrent channels (1-50)")
     parser.add_argument("--workers", type=int, default=MAX_REQUESTS, help="Shared HTTP workers (1-50)")
     parser.add_argument("--job", type=int, help="Process just one job (1-60). Omit for a local batch.")
@@ -318,7 +338,7 @@ def main():
         paths = paths[args.job - 1::JOB_COUNT]
         print(f"Job {args.job}/{JOB_COUNT} | {len(paths)} assigned")
     start = perf_counter()
-    failed = run_batch(paths, args.limit, args.parallel, args.workers)
+    failed = run_batch(paths, args.limit, args.parallel, args.workers, args.watch_only)
     print(f"Saved {len(paths)-failed} | failed {failed} | invalid {len(errors)} | {perf_counter()-start:.2f}s")
     return int(bool(failed or errors))
 

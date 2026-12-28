@@ -19,11 +19,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           sparse-checkout: socials
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Install collector dependencies
@@ -44,7 +44,7 @@ jobs:
           if errors or not 1 <= len(paths) <= 10:
               raise SystemExit("Provide between 1 and 10 valid public channel URLs or handles.")
           start = perf_counter()
-          failed = run_batch(paths, limit=100, channels=10, workers=50)
+          failed = run_batch(paths, limit=100, channels=10, workers=50, watch_only=True)
           elapsed = perf_counter() - start
           print(f"Collection time: {elapsed:.2f}s, failed channels: {failed}")
           seen = set()
@@ -67,7 +67,7 @@ jobs:
           if failed or len(channels) != len(paths):
               raise SystemExit("Incomplete channel batch")
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: socials-youtube-results
