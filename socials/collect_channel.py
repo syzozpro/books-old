@@ -313,6 +313,15 @@ def channel_header(html):
     return data, context, meta, command["token"]
 
 
+class NoRegularVideos(ValueError):
+    """The public channel has no regular Videos tab."""
+
+
+def is_videos_tab(tab):
+    url = tab.get("endpoint", {}).get("commandMetadata", {}).get("webCommandMetadata", {}).get("url", "")
+    return tab.get("title") == "Videos" or urlsplit(url).path.rstrip("/").endswith("/videos")
+
+
 def discover(path, limit):
     try:
         data, context, meta, token = channel_header(fetch(path + "/videos?hl=en&gl=US"))
@@ -321,8 +330,10 @@ def discover(path, limit):
         data, context, meta, token = channel_header(fetch(path + "?hl=en&gl=US"))
     tabs = data["contents"]["twoColumnBrowseResultsRenderer"]["tabs"]
     selected = next((t["tabRenderer"] for t in tabs if t.get("tabRenderer", {}).get("selected")), {})
-    url = selected.get("endpoint", {}).get("commandMetadata", {}).get("webCommandMetadata", {}).get("url", "")
-    is_videos = selected.get("title") == "Videos" or urlsplit(url).path.endswith("/videos")
+    is_videos = is_videos_tab(selected)
+    if (selected and not is_videos and not any(is_videos_tab(t.get("tabRenderer", {})) for t in tabs)
+            and selected.get("title") in {"Home", "Shorts", "Live", "Playlists", "Posts"}):
+        raise NoRegularVideos("No public regular Videos tab")
     items = selected.get("content", {}).get("richGridRenderer", {}).get("contents", [])
     channel = channel_info(path, meta, context, token, data.get("header"))
     del data

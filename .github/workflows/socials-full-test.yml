@@ -7,6 +7,11 @@ on:
         required: true
         type: string
 
+      only_slot:
+        description: "Single partition to verify (default -1 runs all 60)"
+        type: number
+        default: -1
+
 permissions:
   contents: read
 concurrency:
@@ -15,43 +20,14 @@ concurrency:
 
 jobs:
   collect:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
     strategy:
       fail-fast: false
       max-parallel: 60
       matrix:
-        slot: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            socials
-            catalog_pipeline
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.plan_commit }}
-          path: input
-          sparse-checkout: channels.enc
-          sparse-checkout-cone-mode: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - run: python -m pip install --quiet requests==2.33.1 cryptography==46.0.7
-      - name: Collect latest 100 with 50 workers and retry outstanding items up to 3 times
-        env:
-          SLOT: ${{ matrix.slot }}
-          BENCH_KEY: ${{ secrets.SOCIALS_TEST_ZPTPJI_01 }}
-        run: python -u -m socials.full_test
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() }}
-        with:
-          name: socials-slot-${{ matrix.slot }}
-          path: |
-            results-*.enc
-            summary-*.json
-          retention-days: 1
-          if-no-files-found: error
-          compression-level: 0
+        slot: ${{ fromJSON(inputs.only_slot >= 0 && format('[{0}]', inputs.only_slot) || '[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59]') }}
+    uses: ./.github/workflows/socials-partition.yml
+    with:
+      slot: ${{ matrix.slot }}
+      plan_commit: ${{ inputs.plan_commit }}
+    secrets:
+      bench_key: ${{ secrets.SOCIALS_TEST_ZPTPJI_01 }}

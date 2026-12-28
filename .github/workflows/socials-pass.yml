@@ -1,0 +1,68 @@
+name: Socials collection pass
+on:
+  workflow_call:
+    inputs:
+      slot:
+        type: number
+        required: true
+      plan_commit:
+        type: string
+        required: true
+      round:
+        type: number
+        required: true
+      previous:
+        type: number
+        default: 0
+    secrets:
+      bench_key:
+        required: true
+    outputs:
+      retry:
+        value: ${{ jobs.collect.outputs.retry }}
+
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      retry: ${{ steps.collect.outputs.retry }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            socials
+            catalog_pipeline
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.plan_commit }}
+          path: input
+          sparse-checkout: channels.enc
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --quiet requests==2.33.1 cryptography==46.0.7
+      - uses: actions/download-artifact@v4
+        if: inputs.round > 0
+        with:
+          name: socials-pass-${{ inputs.previous }}-slot-${{ inputs.slot }}
+          path: previous
+      - name: Collect outstanding items
+        id: collect
+        env:
+          SLOT: ${{ inputs.slot }}
+          ROUND: ${{ inputs.round }}
+          BENCH_KEY: ${{ secrets.bench_key }}
+        run: python -u -m socials.full_test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: socials-pass-${{ inputs.round }}-slot-${{ inputs.slot }}
+          path: |
+            results-*.enc
+            summary-*.json
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0

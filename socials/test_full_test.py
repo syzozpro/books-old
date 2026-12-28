@@ -1,13 +1,16 @@
 """Offline checks for the Socials full-list workflow."""
 from collections import Counter
-from time import perf_counter
+from contextlib import chdir
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import requests
 
 from socials import full_test as batch
-from socials.collect_channel import channel_icon
+from socials.collect_channel import NoRegularVideos, channel_icon, discover
 
 
 def error(status, headers=None):
@@ -24,6 +27,18 @@ def playlist(*ids):
 
 def reading(vid, date="2026-12-22"):
     return {"video_id": vid, "release_date": date, "views": 123}
+
+
+def simulate_jobs(samples):
+    passes = []
+    for number in range(4):
+        if number:
+            samples[:] = [batch.Sample.restore(json.loads(json.dumps(s.record()))) for s in samples]
+        progress = batch.collect_pass(samples, number)
+        passes.append(progress)
+        if not progress["outstanding"]:
+            break
+    return passes
 
 
 class TestBatch(unittest.TestCase):
@@ -46,7 +61,7 @@ class TestBatch(unittest.TestCase):
         with patch.object(batch, "discover", side_effect=lambda p, n: playlist(*("abc" if p == "one" else "d"))) as discover, \
              patch.object(batch, "enrich", side_effect=fetch), \
              patch.object(batch, "video_info", return_value=dict(reading("a"), views=999)) as date:
-            passes = batch.collect_passes(samples, perf_counter())
+            passes = simulate_jobs(samples)
         self.assertEqual([p["attempted"] for p in passes], [2, 1, 1, 1])
         self.assertEqual([c.args[0] for c in self.pause.call_args_list], [5, 5, 5])
         self.assertEqual(passes[-1]["outstanding"], 0)
@@ -70,17 +85,17 @@ class TestBatch(unittest.TestCase):
 
         with patch.object(batch, "discover", side_effect=discover), \
              patch.object(batch, "enrich", return_value=reading("a")):
-            passes = batch.collect_passes(samples, perf_counter())
+            passes = simulate_jobs(samples)
         self.assertEqual(calls, {"one": 2, "two": 1})
         self.assertEqual(len(passes), 2)
         self.assertGreater(self.pause.call_args.args[0], 118)
         self.assertEqual(samples[1].record()["error"], "http_404")
 
-    def test_denied_batch_checks_one_before_resuming(self):
+    def test_failure_does_not_skip_other_channels(self):
         samples = [batch.Sample(str(i)) for i in range(10)]
         with patch.object(batch, "discover", side_effect=error(403)):
-            passes = batch.collect_passes(samples, perf_counter())
-        self.assertEqual([p["attempted"] for p in passes], [10, 1, 1, 1])
+            passes = simulate_jobs(samples)
+        self.assertEqual([p["attempted"] for p in passes], [10, 10, 10, 10])
         self.assertEqual(passes[-1]["outstanding"], 10)
         self.assertTrue(all(s.record()["error"] == "http_403" for s in samples))
 
@@ -88,9 +103,45 @@ class TestBatch(unittest.TestCase):
         sample = batch.Sample("one")
         with patch.object(batch, "discover", return_value=playlist("a", "b", "c")), \
              patch.object(batch, "enrich", side_effect=[reading("a"), error(429), reading("b"), reading("c")]):
-            batch.collect_passes([sample], perf_counter())
+            items = [sample]
+            simulate_jobs(items)
+            sample = items[0]
         self.assertEqual(sample.record()["videos"], [reading(k) for k in "abc"])
         self.assertFalse(sample.errors)
+
+    def test_no_videos_tab(self):
+        tabs = [{"tabRenderer": {"title": name, "selected": name == "Home"}}
+                for name in ["Home", "Shorts", "Live"]]
+        data = {"contents": {"twoColumnBrowseResultsRenderer": {"tabs": tabs}}}
+        with patch("socials.collect_channel.fetch"), \
+             patch("socials.collect_channel.channel_header", return_value=(data, {}, {}, "token")):
+            with self.assertRaises(NoRegularVideos):
+                discover("/@test", 100)
+
+    def test_empty_job_saves_and_exits_normally(self):
+        key = "test" * 10
+        with TemporaryDirectory() as temp, chdir(temp), patch.object(batch, "discover", side_effect=error(500)):
+            Path("previous").mkdir()
+            for n in range(4):
+                batch.run(0, ["/@test"], Path("data.gz"), key, "run", n)
+                summary = json.loads(Path("summary-0.json").read_text())
+                self.assertTrue(summary["zero_readings"])
+                self.assertEqual(summary["retry"], n < 3)
+                Path("results-0.enc").replace("previous/results-0.enc")
+            with self.assertRaises(ValueError):
+                batch.run(0, ["/@test"], Path("data.gz"), key, "run", 4)
+
+    def test_skipped_channels_and_zero_views(self):
+        samples = [batch.Sample("shorts"), batch.Sample("video")]
+        def get(path, limit):
+            if path == "shorts":
+                raise NoRegularVideos()
+            return playlist("a")
+        with patch.object(batch, "discover", side_effect=get), \
+             patch.object(batch, "enrich", return_value=dict(reading("a"), views=0)):
+            self.assertEqual(len(simulate_jobs(samples)), 1)
+        self.assertEqual(samples[0].record()["skipped"], "no_regular_videos")
+        self.assertEqual(samples[1].record()["videos"][0]["views"], 0)
 
     def test_icon_from_channel_or_header(self):
         meta = {"avatar": {"thumbnails": [{"url": "//example.org/icon", "width": 128}]}}

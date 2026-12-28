@@ -1,0 +1,59 @@
+name: Socials partition
+on:
+  workflow_call:
+    inputs:
+      slot:
+        type: number
+        required: true
+      plan_commit:
+        type: string
+        required: true
+    secrets:
+      bench_key:
+        required: true
+
+jobs:
+  initial:
+    uses: ./.github/workflows/socials-pass.yml
+    with:
+      slot: ${{ inputs.slot }}
+      plan_commit: ${{ inputs.plan_commit }}
+      round: 0
+    secrets:
+      bench_key: ${{ secrets.bench_key }}
+
+  retry_1:
+    needs: initial
+    if: needs.initial.outputs.retry == 'true'
+    uses: ./.github/workflows/socials-pass.yml
+    with:
+      slot: ${{ inputs.slot }}
+      plan_commit: ${{ inputs.plan_commit }}
+      round: 1
+      previous: 0
+    secrets:
+      bench_key: ${{ secrets.bench_key }}
+
+  retry_2:
+    needs: retry_1
+    if: needs.retry_1.outputs.retry == 'true'
+    uses: ./.github/workflows/socials-pass.yml
+    with:
+      slot: ${{ inputs.slot }}
+      plan_commit: ${{ inputs.plan_commit }}
+      round: 2
+      previous: 1
+    secrets:
+      bench_key: ${{ secrets.bench_key }}
+
+  retry_3:
+    needs: retry_2
+    if: needs.retry_2.outputs.retry == 'true'
+    uses: ./.github/workflows/socials-pass.yml
+    with:
+      slot: ${{ inputs.slot }}
+      plan_commit: ${{ inputs.plan_commit }}
+      round: 3
+      previous: 2
+    secrets:
+      bench_key: ${{ secrets.bench_key }}

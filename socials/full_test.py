@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import perf_counter, sleep
+from time import perf_counter, sleep, time
 
 import requests
 from urllib3.exceptions import InvalidHeader
@@ -15,16 +15,19 @@ from urllib3.util.retry import Retry
 
 from catalog_pipeline.artifact_crypto import transform
 from socials.collect_channel import (
-    CHANNELS_PER_JOB, JOB_COUNT, MAX_REQUESTS, channel_path, discover, enrich, local, video_info,
+    CHANNELS_PER_JOB, JOB_COUNT, MAX_REQUESTS, NoRegularVideos, channel_path, discover, enrich, local, video_info,
 )
 
 RETRY_PASSES = 3
 RETRY_SECONDS = 5
 BLOCKED = {"http_403", "http_429"}
-PERMANENT = {"http_404", "http_410"}
+SKIPPED = "no_regular_videos"
+PERMANENT = {"http_404", "http_410", SKIPPED}
 
 
 def reason(exc):
+    if isinstance(exc, NoRegularVideos):
+        return SKIPPED
     if isinstance(exc, requests.HTTPError) and exc.response is not None:
         return f"http_{exc.response.status_code}"
     if isinstance(exc, requests.RequestException):
@@ -38,7 +41,7 @@ def defer_retries():
 
 
 class Sample:
-    """Keep successful readings and playlist order across passes, in this job only."""
+    """Keep successful readings and playlist order across encrypted job artifacts."""
 
     def __init__(self, path):
         self.path = path
@@ -58,8 +61,31 @@ class Sample:
             except InvalidHeader:
                 delay = None
             if delay:
-                self.retry_after = max(self.retry_after, perf_counter() + delay)
+                self.retry_after = max(self.retry_after, time() + delay)
         return code
+
+    @classmethod
+    def restore(cls, record):
+        item = cls(record["path"])
+        item.retry_after = record.get("retry_after", 0)
+        item.error = record.get("error") or record.get("skipped")
+        if item.error:
+            item.detail = record.get("detail", "")
+            return item
+        item.channel = record["channel"]
+        item.source = record["source"]
+        item.collected_at = record["collected_at"]
+        item.videos = {v["video_id"]: v for v in record["videos"]}
+        item.errors = record["errors"]
+        # Use IDs only for missing entries. Never persist browser context or tokens.
+        ids = record.get("video_order", list(item.videos))
+        if (not 0 < len(ids) <= 100 or len(set(ids)) != len(ids)
+                or set(ids) != set(item.videos) | set(item.errors)
+                or item.videos.keys() & item.errors.keys()):
+            raise ValueError("Inconsistent video checkpoint")
+        item.rows = [{"video_id": vid} for vid in ids]
+        item.context = None
+        return item
 
     def collect(self):
         self.blocked = self.error = None
@@ -103,6 +129,16 @@ class Sample:
                 or any(not v["release_date"] for v in self.videos.values()))
 
     def record(self):
+        out = self._record()
+        if self.retry_after:
+            out["retry_after"] = self.retry_after
+        if self.errors:
+            out["video_order"] = [row["video_id"] for row in self.rows]
+        return out
+
+    def _record(self):
+        if self.error == SKIPPED:
+            return {"path": self.path, "skipped": SKIPPED}
         if self.error:
             return {"path": self.path, "error": self.error, "detail": self.detail}
         ordered = [self.videos[row["video_id"]] for row in self.rows if row["video_id"] in self.videos]
@@ -110,60 +146,59 @@ class Sample:
                 "videos": ordered, "collected_at": self.collected_at, "errors": self.errors}
 
 
-def collect_passes(samples, start):
-    pending = samples
-    passes = []
+def collect_pass(samples, number):
+    pending = [s for s in samples if not number or s.needs_retry()]
+    if number and pending:
+        wait_for = max(RETRY_SECONDS, max(s.retry_after for s in pending) - time())
+        if wait_for > 80 * 60:
+            print("Retry delay exceeds job budget. Preserving outstanding items.", flush=True)
+            return dict(attempted=0, outstanding=len(pending), deferred=True)
+        print(f"Follow-up job {number}: {len(pending)} channels, waiting {wait_for:.1f}s", flush=True)
+        sleep(wait_for)
     with ThreadPoolExecutor(max_workers=min(MAX_REQUESTS, CHANNELS_PER_JOB),
                             initializer=defer_retries) as pool:
-        for number in range(RETRY_PASSES + 1):
-            if not pending:
-                break
-            wait_for = max(RETRY_SECONDS if number else 0,
-                           max(s.retry_after for s in pending) - perf_counter())
-            if wait_for:
-                # Reserve time for encryption and artifact upload under the 90 minute job timeout.
-                if perf_counter() + wait_for > start + 80 * 60:
-                    print("Retry delay exceeds job budget. Saving outstanding items.", flush=True)
-                    break
-                print(f"Retry {number}: {len(pending)} outstanding, waiting {wait_for:.1f}s", flush=True)
-                sleep(wait_for)
-            ready = [s for s in pending if not s.blocked]
-            attempted = 0
-            # If a whole job was refused, check one affected channel before resuming the rest.
-            blocked = [s for s in pending if s.blocked]
-            if blocked:
-                probe = blocked[0]
-                pool.submit(probe.collect).result()
-                attempted += 1
-                if not probe.blocked:
-                    ready.extend(blocked[1:])
-            jobs = {pool.submit(s.collect): s for s in ready}
-            failed = sum(bool(s.error) for s in blocked[:1])
-            for job in as_completed(jobs):
-                job.result()
-                attempted += 1
-                failed += int(bool(jobs[job].error))
-                if attempted % 50 == 0:
-                    print(f"Pass {number}: {attempted}/{len(pending)} checked, {failed} failed", flush=True)
-            pending = [s for s in pending if s.needs_retry()]
-            passes.append(dict(attempted=attempted, outstanding=len(pending)))
-            print(f"Pass {number}: {passes[-1]}", flush=True)
-    return passes
+        jobs = {pool.submit(s.collect): s for s in pending}
+        failed = 0
+        for attempted, job in enumerate(as_completed(jobs), 1):
+            job.result()
+            failed += int(jobs[job].error not in (None, SKIPPED))
+            if attempted % 50 == 0:
+                print(f"Job {number}: {attempted}/{len(pending)} checked, {failed} failed", flush=True)
+    return dict(attempted=len(pending), outstanding=sum(s.needs_retry() for s in samples))
 
 
-def run(slot, inputs, dest, key, run_id):
-    samples = [Sample(path) for path in inputs[slot::JOB_COUNT]]
+def restore(slot, dest, key, run_id, number, paths):
+    transform(Path("previous") / f"results-{slot}.enc", dest, key,
+              f"socials-{run_id}-{slot}-{number - 1}", decrypt=True)
+    with gzip.open(dest, "rt", encoding="utf8") as saved:
+        samples = [Sample.restore(json.loads(line)) for line in saved]
+    if [s.path for s in samples] != paths:
+        raise ValueError("The checkpoint does not match this partition")
+    return samples
+
+
+def run(slot, inputs, dest, key, run_id, number=0):
+    if not 0 <= number <= RETRY_PASSES:
+        raise ValueError("Invalid retry number")
+    paths = inputs[slot::JOB_COUNT]
+    samples = (restore(slot, dest, key, run_id, number, paths) if number else
+               [Sample(path) for path in paths])
     totals = Counter(assigned=len(samples))
     failures = Counter()
     start = perf_counter()
     print(f"Slot {slot}: {len(samples)} assigned, up to {min(MAX_REQUESTS, CHANNELS_PER_JOB)} "
           "concurrent requests, one per channel", flush=True)
-    passes = collect_passes(samples, start)
+    progress = collect_pass(samples, number)
+    remaining = progress['outstanding']
+    retry = bool(remaining and number < RETRY_PASSES and not progress.get('deferred'))
     with gzip.open(dest, "wt", encoding="utf8", compresslevel=3) as out:
         for sample in samples:
             result = sample.record()
             out.write(json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n")
             totals["processed"] += 1
+            if sample.error == SKIPPED:
+                totals["skipped"] += 1
+                continue
             if sample.error:
                 totals["failed"] += 1
                 failures["channel_" + sample.error] += 1
@@ -179,25 +214,29 @@ def run(slot, inputs, dest, key, run_id):
             totals["short"] += int(n + missing < 100)
             totals["partial" if missing or n != dated else "complete"] += 1
             failures.update(sample.errors.values())
-    transform(dest, f"results-{slot}.enc", key, f"socials-{run_id}-{slot}")
+    transform(dest, f"results-{slot}.enc", key, f"socials-{run_id}-{slot}-{number}")
     report = dict(slot=slot, seconds=round(perf_counter()-start, 2), totals=totals,
-                  failures=failures, passes=passes)
+                  zero_readings=not totals["exact"],
+                  failures=failures, round=number, progress=progress, retry=retry)
     Path(f"summary-{slot}.json").write_text(json.dumps(report))
     print(json.dumps(report))
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+            print(f'retry={str(retry).lower()}', file=out)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
             print(f"### Job {slot} · {totals['complete']}/{totals['assigned']} complete", file=out)
             print(f"{totals['failed']} failed · {totals['partial']} partial · "
+                  f"{totals['skipped']} without regular videos · "
                   f"{totals['icons']} channel icons · {totals['exact']} exact counts · "
                   f"{totals['dated']} publication dates\n", file=out)
             print("|Pass|Channels attempted|Still retryable|\n|---|---:|---:|", file=out)
-            for number, entry in enumerate(passes):
-                print(f"|{number or 'Initial'}|{entry['attempted']}|{entry['outstanding']}|", file=out)
+            print(f"|{number or 'Initial'}|{progress['attempted']}|{remaining}|", file=out)
     if totals["failed"] or totals["partial"]:
         print(f"::warning::{totals['failed']} failed channels, {totals['partial']} partial. "
               f"{totals['exact'] - totals['dated']} missing dates. See summary artifact.")
     if samples and not totals["exact"]:
-        raise SystemExit("No confirmed video counts in this partition. Results saved.")
+        print("::warning::No confirmed video counts. Saved the report without inventing any view counts.")
 
 
 def main():
@@ -212,7 +251,8 @@ def main():
         if not paths or len(set(paths)) != len(paths) or any(
                 channel_path("https://www.youtube.com" + p) != p for p in paths):
             raise ValueError("Invalid channel list")
-        run(slot, paths, Path(temp) / "results.jsonl.gz", key, os.environ["GITHUB_RUN_ID"])
+        run(slot, paths, Path(temp) / "results.jsonl.gz", key, os.environ["GITHUB_RUN_ID"],
+            int(os.environ.get("ROUND", "0")))
 
 
 if __name__ == "__main__":
