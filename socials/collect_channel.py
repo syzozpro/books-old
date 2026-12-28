@@ -22,7 +22,7 @@ from urllib3.util.retry import Retry
 SITE = "https://www.youtube.com"
 JOB_COUNT = 60
 CHANNELS_PER_JOB = 50
-MAX_REQUESTS = 100
+MAX_REQUESTS = 50
 PAGE_SIZE = 30
 VIDEO_DETAILS = ("/youtubei/v1/player?prettyPrint=false&fields=videoDetails(videoId,title,viewCount,thumbnail),"
                  "microformat/playerMicroformatRenderer/publishDate")
@@ -43,7 +43,7 @@ def fetch(path, payload=None):
         session.headers["Accept-Language"] = "en-US,en;q=0.9"
         retry = Retry(total=2, backoff_factor=1, status_forcelist=(502, 503, 504),
                       allowed_methods={"GET", "POST"})
-        session.mount("https://", HTTPAdapter(max_retries=retry))
+        session.mount("https://", HTTPAdapter(max_retries=0 if getattr(local, "defer_retries", False) else retry))
         local.session = session
     response = local.session.request("POST" if payload else "GET", SITE + path,
                                      json=payload, timeout=(8, 25))
@@ -266,12 +266,24 @@ def video_info(video_id, context, watch_only=False):
             return watch_record(video_id, html)
         except ValueError as exc:
             # A script can mention ytInitialData even if the actual JSON was cut off.
-            if "</html>" in html.lower() or attempt == 2:
+            if getattr(local, "defer_retries", False) or "</html>" in html.lower() or attempt == 2:
                 raise ValueError(f"Watch page {video_id} ({len(html):,} chars): {exc}") from exc
             sleep(1 + attempt)
 
 
-def channel_info(path, meta, context, token):
+def channel_icon(meta, header):
+    thumbnails = (meta.get("avatar") or {}).get("thumbnails") or []
+    avatar = find(header, "avatarViewModel") or {}
+    sources = (avatar.get("image") or {}).get("sources") or []
+    images = [img for img in [*thumbnails, *sources]
+              if isinstance(img, dict) and str(img.get("url", "")).startswith(("https://", "//"))]
+    if not images:
+        return None
+    url = max(images, key=lambda img: int(img.get("width") or 0))["url"]
+    return "https:" + url if url.startswith("//") else url
+
+
+def channel_info(path, meta, context, token, header):
     about = find(browse(context, token), "aboutChannelViewModel")
     if not about:
         raise ValueError("Channel About panel unavailable")
@@ -280,6 +292,7 @@ def channel_info(path, meta, context, token):
         "channel_id": meta["externalId"],
         "name": meta["title"],
         "url": SITE + path,
+        "icon_url": channel_icon(meta, header),
         "subscriber_count": count(subs) if subs else None,
         "total_videos": count(about["videoCountText"]),
     }
@@ -311,8 +324,8 @@ def discover(path, limit):
     url = selected.get("endpoint", {}).get("commandMetadata", {}).get("webCommandMetadata", {}).get("url", "")
     is_videos = selected.get("title") == "Videos" or urlsplit(url).path.endswith("/videos")
     items = selected.get("content", {}).get("richGridRenderer", {}).get("contents", [])
+    channel = channel_info(path, meta, context, token, data.get("header"))
     del data
-    channel = channel_info(path, meta, context, token)
     if PAGE_SIZE < limit <= 100 or not is_videos:
         try:
             rows = playlist_videos(channel["channel_id"], limit)
@@ -330,7 +343,7 @@ def discover(path, limit):
     return channel, context, rows, "videos"
 
 
-def enrich(row, context, watch_only=False):
+def enrich(row, context, watch_only=False, *, date_error=None):
     vid = row["video_id"]
     if "title" in row and not watch_only:
         try:
@@ -344,8 +357,9 @@ def enrich(row, context, watch_only=False):
             if not stats["release_date"]:
                 try:
                     stats["release_date"] = video_info(vid, context, watch_only=True)["release_date"]
-                except (ValueError, requests.RequestException):
-                    pass
+                except (ValueError, requests.RequestException) as exc:
+                    if date_error:
+                        date_error(exc)
             return {**row, **stats}
     return video_info(vid, context, watch_only)
 
@@ -454,13 +468,13 @@ def main():
     parser.add_argument("--limit", type=int, default=100, help="Videos per channel (default 100)")
     parser.add_argument("--watch-only", action="store_true", help="Read video details from public watch pages")
     parser.add_argument("--parallel", type=int, default=CHANNELS_PER_JOB, help="Concurrent channels (1-50)")
-    parser.add_argument("--workers", type=int, default=MAX_REQUESTS, help="Shared HTTP workers (1-100)")
+    parser.add_argument("--workers", type=int, default=MAX_REQUESTS, help=f"Shared HTTP workers (1-{MAX_REQUESTS})")
     parser.add_argument("--job", type=int, help="Process just one job (1-60). Omit for a local batch.")
     args = parser.parse_args()
     if args.limit <= 0:
         parser.error("limit must be positive")
     if not 1 <= args.workers <= MAX_REQUESTS or not 1 <= args.parallel <= CHANNELS_PER_JOB:
-        parser.error("workers must be 1-100 and parallel must be 1-50")
+        parser.error(f"workers must be 1-{MAX_REQUESTS} and parallel must be 1-{CHANNELS_PER_JOB}")
     if args.job is not None and not 1 <= args.job <= JOB_COUNT:
         parser.error(f"job must be between 1 and {JOB_COUNT}")
     lines = list(args.channels)
