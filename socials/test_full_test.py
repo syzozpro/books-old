@@ -48,6 +48,7 @@ class TestBatch(unittest.TestCase):
              patch.object(batch, "video_info", return_value=dict(reading("a"), views=999)) as date:
             passes = batch.collect_passes(samples, perf_counter())
         self.assertEqual([p["attempted"] for p in passes], [2, 1, 1, 1])
+        self.assertEqual([c.args[0] for c in self.pause.call_args_list], [5, 5, 5])
         self.assertEqual(passes[-1]["outstanding"], 0)
         self.assertEqual(discover.call_count, 2)
         self.assertEqual(date.call_count, 1)

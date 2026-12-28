@@ -18,7 +18,8 @@ from socials.collect_channel import (
     CHANNELS_PER_JOB, JOB_COUNT, MAX_REQUESTS, channel_path, discover, enrich, local, video_info,
 )
 
-RETRY_DELAYS = (15, 30, 60)
+RETRY_PASSES = 3
+RETRY_SECONDS = 5
 BLOCKED = {"http_403", "http_429"}
 PERMANENT = {"http_404", "http_410"}
 
@@ -114,10 +115,11 @@ def collect_passes(samples, start):
     passes = []
     with ThreadPoolExecutor(max_workers=min(MAX_REQUESTS, CHANNELS_PER_JOB),
                             initializer=defer_retries) as pool:
-        for number, delay in enumerate((0, *RETRY_DELAYS)):
+        for number in range(RETRY_PASSES + 1):
             if not pending:
                 break
-            wait_for = max(delay, max(s.retry_after for s in pending) - perf_counter())
+            wait_for = max(RETRY_SECONDS if number else 0,
+                           max(s.retry_after for s in pending) - perf_counter())
             if wait_for:
                 # Reserve time for encryption and artifact upload under the 90 minute job timeout.
                 if perf_counter() + wait_for > start + 80 * 60:
