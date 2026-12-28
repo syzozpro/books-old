@@ -197,14 +197,13 @@ def video_info(video_id, context, watch_only=False):
             pass
     for attempt in range(3):
         html = fetch("/watch?v=" + video_id + "&hl=en&gl=US")
-        if "ytInitialData" in html or "ytInitialPlayerResponse" in html:
+        try:
             return watch_record(video_id, html)
-        # Retry truncated responses only. A complete interstitial is not a video.
-        if "</html>" in html.lower() or attempt == 2:
-            title = re.search(r"<title[^>]*>([^<]{1,100})</title>", html, re.I)
-            label = title[1].strip() if title else "no title"
-            raise ValueError(f"Watch page {video_id} missing metadata ({len(html)} chars, {label!r})")
-        sleep(1 + attempt)
+        except ValueError as exc:
+            # A script can mention ytInitialData even if the actual JSON was cut off.
+            if "</html>" in html.lower() or attempt == 2:
+                raise ValueError(f"Watch page {video_id} ({len(html):,} chars): {exc}") from exc
+            sleep(1 + attempt)
 
 
 def channel_info(path, meta, context, token):
@@ -223,8 +222,11 @@ def channel_info(path, meta, context, token):
 
 def collect_channel(path, limit, pool, window, watch_only=False, flaresolverr=False):
     html = pool.submit(channel_page, path, flaresolverr).result()
-    data = embedded(html, r"var ytInitialData\s*=")
-    context = embedded(html, r'"INNERTUBE_CONTEXT":')
+    try:
+        data = embedded(html, r"var ytInitialData\s*=")
+        context = embedded(html, r'"INNERTUBE_CONTEXT":')
+    except ValueError as exc:
+        raise ValueError(f"Channel page ({len(html):,} chars): {exc}") from exc
     meta = data["metadata"]["channelMetadataRenderer"]
     token = find(data["header"], "continuationCommand")["token"]
     tabs = data["contents"]["twoColumnBrowseResultsRenderer"]["tabs"]
