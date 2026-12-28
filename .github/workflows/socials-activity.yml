@@ -1,0 +1,56 @@
+name: Socials channel activity
+on:
+  workflow_dispatch:
+    inputs:
+      collection_run:
+        type: string
+        required: true
+      plan_commit:
+        type: string
+        required: true
+permissions:
+  actions: read
+  contents: read
+jobs:
+  evaluate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Verify completed uploads collection
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.collection_run }}
+        run: |
+          [[ "$RUN" =~ ^[1-9][0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" | jq -e '
+            .path == ".github/workflows/socials-full-test.yml" and
+            .head_branch == "main" and .conclusion == "success"'
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            socials
+            catalog_pipeline
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.plan_commit }}
+          path: input
+          sparse-checkout: activity.enc
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --quiet cryptography==46.0.7
+      - name: Check latest published regular video per channel
+        env:
+          SOURCE_RUN: ${{ inputs.collection_run }}
+          ACTIVITY_KEY: ${{ secrets.SOCIALS_ACTIVITY_KEY }}
+        run: python -m socials.activity
+      - uses: actions/upload-artifact@v7
+        with:
+          name: socials-channel-activity
+          path: activity-result.enc
+          retention-days: 1
+          if-no-files-found: error
