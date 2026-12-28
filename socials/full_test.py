@@ -110,6 +110,8 @@ class Sample:
                     # A missing date never invalidates or replaces a verified count.
                     info = video_info(vid, self.context, watch_only=True)
                     previous["release_date"] = info["release_date"]
+                    if info.get("release_date_estimated"):
+                        previous["release_date_estimated"] = True
                 else:
                     video = enrich(row, self.context, watch_only="title" not in row, date_error=self.failure)
                     if type(video["views"]) is not int or video["views"] < 0 or video["video_id"] != vid:
@@ -210,6 +212,7 @@ def run(slot, inputs, dest, key, run_id, number=0):
             totals["icons"] += int(bool(sample.channel.get("icon_url")))
             totals["exact"] += n
             totals["dated"] += dated
+            totals["estimated_dates"] += sum(bool(v.get("release_date_estimated")) for v in sample.videos.values())
             totals["missing"] += missing
             totals["short"] += int(n + missing < 100)
             totals["partial" if missing or n != dated else "complete"] += 1
@@ -229,7 +232,7 @@ def run(slot, inputs, dest, key, run_id, number=0):
             print(f"{totals['failed']} failed · {totals['partial']} partial · "
                   f"{totals['skipped']} without regular videos · "
                   f"{totals['icons']} channel icons · {totals['exact']} exact counts · "
-                  f"{totals['dated']} publication dates\n", file=out)
+                  f"{totals['dated']} publication dates ({totals['estimated_dates']} estimated)\n", file=out)
             print("|Pass|Channels attempted|Still retryable|\n|---|---:|---:|", file=out)
             print(f"|{number or 'Initial'}|{progress['attempted']}|{remaining}|", file=out)
     if totals["failed"] or totals["partial"]:

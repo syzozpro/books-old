@@ -1,6 +1,7 @@
 """Offline checks for the Socials full-list workflow."""
 from collections import Counter
 from contextlib import chdir
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +11,9 @@ from unittest.mock import patch
 import requests
 
 from socials import full_test as batch
-from socials.collect_channel import NoRegularVideos, channel_icon, discover
+from socials.collect_channel import (
+    NoRegularVideos, channel_icon, discover, enrich, local, relative_release_date, release_fields,
+)
 
 
 def error(status, headers=None):
@@ -149,3 +152,31 @@ class TestBatch(unittest.TestCase):
         self.assertEqual(channel_icon(meta, {}), "https://example.org/icon")
         self.assertEqual(channel_icon(meta, header), "https://example.org/big")
         self.assertIsNone(channel_icon({}, {}))
+
+    def test_premiere_dates(self):
+        # 01:15 Pacific. A premiere four hours ago was on the previous day.
+        now = datetime(2026, 12, 28, 9, 15, tzinfo=timezone.utc)
+        for label in ("Premiered 4 hours ago", "4h ago", "Premiered yesterday", "1 day ago"):
+            self.assertEqual(relative_release_date(label, now), "2026-12-27")
+        for label in ("Premiered today", "Premiered 15 minutes ago", "1h ago", "just now"):
+            self.assertEqual(relative_release_date(label, now), "2026-12-28")
+        self.assertEqual(release_fields("Premiered Dec 27, 2026"), {"release_date": "2026-12-27"})
+        for label in ("Premieres in 2 hours", "3 months ago", "", None):
+            self.assertEqual(release_fields(label), {"release_date": None})
+
+    def test_compact_date_survives_watch_error(self):
+        data = {"viewCountEntity": {"viewCountNumber": "0"},
+                "updateDateTextAction": {"dateText": {"simpleText": "5h ago"}}}
+        row = {"video_id": "x", "title": "A"}
+        with patch("socials.collect_channel.fetch", return_value=data), \
+             patch("socials.collect_channel.video_info", side_effect=[reading("x"), error(429)]) as watch, \
+             patch.object(local, "date_lookup_unavailable", False, create=True):
+            exact = enrich(row, {})
+            self.assertEqual(exact["release_date"], "2026-12-22")
+            self.assertNotIn("release_date_estimated", exact)
+            for _ in range(2):
+                fallback = enrich(row, {})
+                self.assertTrue(fallback["release_date_estimated"])
+                self.assertTrue(fallback["release_date"])
+                self.assertEqual(fallback["views"], 0)
+            self.assertEqual(watch.call_count, 2)

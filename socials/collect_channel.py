@@ -2,7 +2,7 @@
 import argparse
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -13,6 +13,7 @@ import threading
 from time import perf_counter, sleep
 import unicodedata
 from urllib.parse import unquote, urlsplit
+from zoneinfo import ZoneInfo
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -178,12 +179,15 @@ def playlist_videos(channel_id, limit):
     return list(rows.values())
 
 
-def release_date(value):
-    """Use the date YouTube displays, never the collection time or relative age."""
+def date_text(value):
     if isinstance(value, dict):
         value = value.get("simpleText") or "".join(r.get("text", "") for r in value.get("runs", []))
-    if not isinstance(value, str):
-        return None
+    return value.strip() if isinstance(value, str) else ""
+
+
+def release_date(value):
+    """Use the date YouTube displays, never the collection timestamp."""
+    value = date_text(value)
     try:
         if re.match(r"^\d{4}-\d\d-\d\d(?:T|$)", value):
             return date.fromisoformat(value[:10]).isoformat()
@@ -194,6 +198,35 @@ def release_date(value):
     except ValueError:
         pass
     return None
+
+
+def relative_release_date(value, now=None):
+    """Estimate recent dates only, in the same Pacific calendar as YouTube publishDate."""
+    text = re.sub(r"^premiered\s+", "", date_text(value).lower())
+    current = now or datetime.now(timezone.utc)
+    pacific = ZoneInfo("America/Los_Angeles")
+    if text in ("today", "just now", "yesterday"):
+        days = 1 if text == "yesterday" else 0
+        return (current.astimezone(pacific).date() - timedelta(days=days)).isoformat()
+    match = re.fullmatch(r"(\d{1,3}|an?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\s+ago", text)
+    if not match:
+        return None
+    n = int(match[1]) if match[1].isdigit() else 1
+    seconds = n * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match[2][0]]
+    if seconds > 7 * 86400:
+        return None
+    instant = current.astimezone(timezone.utc) - timedelta(seconds=seconds)
+    return instant.astimezone(pacific).date().isoformat()
+
+
+def release_fields(value):
+    exact = release_date(value)
+    if exact:
+        return {"release_date": exact}
+    estimate = relative_release_date(value)
+    if estimate:
+        return {"release_date": estimate, "release_date_estimated": True}
+    return {"release_date": None}
 
 
 def video_stats(video_id, context):
@@ -207,7 +240,7 @@ def video_stats(video_id, context):
     if not re.fullmatch(r"[0-9]+", str(value)):
         raise ValueError("Missing exact views")
     action = find(data, "updateDateTextAction") or {}
-    return {"views": int(value), "release_date": release_date(action.get("dateText"))}
+    return {"views": int(value), **release_fields(action.get("dateText"))}
 
 
 def video_record(video_id, player):
@@ -241,13 +274,13 @@ def watch_record(video_id, html):
         if current != video_id or not title or not views.isdigit():
             raise ValueError(f"Missing exact public metadata for {video_id}") from None
         return {"video_id": video_id, "title": title, "views": int(views),
-                "release_date": release_date(primary.get("dateText")),
+                **release_fields(primary.get("dateText")),
                 "thumbnail_url": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
                 "video_url": f"{SITE}/watch?v={video_id}"}
     if not video["release_date"] and "ytInitialData" in html:
         try:
             primary = find(initial_data(html).get("contents"), "videoPrimaryInfoRenderer") or {}
-            video["release_date"] = release_date(primary.get("dateText"))
+            video.update(release_fields(primary.get("dateText")))
         except ValueError:
             pass
     return video
@@ -365,11 +398,17 @@ def enrich(row, context, watch_only=False, *, date_error=None):
         else:
             # Recent uploads can show only a relative age in the compact response.
             # Keep the exact counter even if the watch page lacks a publication date.
-            if not stats["release_date"]:
+            if ((not stats["release_date"] or stats.get("release_date_estimated"))
+                    and not getattr(local, "date_lookup_unavailable", False)):
                 try:
-                    stats["release_date"] = video_info(vid, context, watch_only=True)["release_date"]
+                    info = video_info(vid, context, watch_only=True)
+                    if info["release_date"]:
+                        stats = {**info, "views": stats["views"]}
+                        return {**stats, **row}
                 except (ValueError, requests.RequestException) as exc:
-                    if date_error:
+                    if isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code in (403, 429):
+                        local.date_lookup_unavailable = True
+                    if date_error and not stats["release_date"]:
                         date_error(exc)
             return {**row, **stats}
     return video_info(vid, context, watch_only)
