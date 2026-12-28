@@ -182,9 +182,11 @@ def verify(directory, inventory, key, run_id, *, games, expired, out):
                     responses[code] += value
                 progress = report["progress"]
                 deferred = progress.get("deferred", False)
+                held = progress.get("held", 0)
                 attempted, remaining = progress["attempted"], progress["outstanding"]
                 if (type(deferred) is not bool or not count(attempted) or not count(remaining)
-                        or attempted != (0 if deferred else pending) or remaining > pending
+                        or not count(held) or (held and (not number or deferred or not attempted))
+                        or attempted != (0 if deferred else pending - held) or not held <= remaining <= pending
                         or (deferred and (not number or remaining != pending))):
                     raise ValueError("Invalid pass progress")
                 if not number:

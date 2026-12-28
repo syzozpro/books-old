@@ -120,6 +120,15 @@ class TestBatch(unittest.TestCase):
         discover.assert_called_once()
         self.pause.assert_not_called()
 
+    def test_long_wait_does_not_block_other_channels(self):
+        a, b = batch.Sample("one"), batch.Sample("two")
+        a.error = b.error = "transport"
+        a.retry_after = batch.time() + 7100
+        with patch.object(batch, "discover", side_effect=error(404)) as get:
+            self.assertEqual(batch.collect_pass([a, b], 1), dict(attempted=1, outstanding=1, held=1))
+        get.assert_called_once_with("two", 100)
+        self.pause.assert_called_once_with(5)
+
     def test_retry_deferred_videos(self):
         sample = batch.Sample("one")
         with patch.object(batch, "discover", return_value=playlist("a", "b", "c")), \

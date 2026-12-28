@@ -37,6 +37,7 @@ class IncrementalTest(unittest.TestCase):
         self.enterContext(patch("requests.Session.request", side_effect=AssertionError("offline")))
         self.enterContext(patch.object(batch, "sleep"))
         self.discover = self.enterContext(patch.object(batch, "discover"))
+        self.context = self.enterContext(patch.object(batch, "retry_context", return_value={"token": "next"}))
         self.views = self.enterContext(patch.object(batch, "video_views"))
         self.enrich = self.enterContext(patch.object(batch, "enrich"))
         self.info = self.enterContext(patch.object(batch, "video_info"))
@@ -104,6 +105,22 @@ class IncrementalTest(unittest.TestCase):
         self.assertEqual([c.args[0] for c in self.views.call_args_list], [KNOWN, OLDER, OLDER, known[2]])
         self.enrich.assert_not_called()
         self.info.assert_not_called()
+
+    def test_bad_context_does_not_retire_videos(self):
+        self.discover.return_value = playlist(KNOWN)
+        self.views.side_effect = [requests.Timeout(), 0]
+        sample = batch.Sample(PATH, known=[KNOWN])
+        sample.collect()
+        gone = requests.Response()
+        gone.status_code = 404
+        self.context.side_effect = [requests.HTTPError(response=gone), {}]
+        for _ in range(2):
+            sample = batch.Sample.restore(sample.record(), known=[KNOWN])
+            self.assertTrue(sample.needs_retry())
+            sample.collect()
+        self.assertFalse(sample.needs_retry())
+        self.discover.assert_called_once()
+        self.assertEqual(sample.videos[KNOWN]["views"], 0)
 
     def test_duplicate_checkpoint_reading_is_rejected(self):
         self.discover.return_value = playlist(KNOWN)

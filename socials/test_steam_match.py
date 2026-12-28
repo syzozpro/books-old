@@ -51,6 +51,42 @@ class SteamMatchTest(unittest.TestCase):
         games[8] = "Grand Theft Auto V"
         self.assertEqual(SteamMatcher(games).match("", game="Grand Theft Auto V"), [8])
 
+    def test_red_alert_store_bundles(self):
+        games = {2229840: "Command & Conquer Red Alert™, Counterstrike™ and The Aftermath™",
+                 2229850: "Command & Conquer Red Alert™ 2 and Yuri’s Revenge™",
+                 17480: "Command & Conquer™ Red Alert™ 3",
+                 24800: "Command & Conquer: Red Alert 3 - Uprising"}
+        match = SteamMatcher(games).match
+        generic = "Command & Conquer: Red Alert"
+        for title, expected in (("Red Alert | Cycle", 2229840), ("Red Alert2 on CnCNet", 2229850),
+                                ("Red Alert II", 2229850), ("Yuri’s Revenge", 2229850),
+                                ("Red Alert 3", 17480), ("Red Alert 3 - Uprising", 24800)):
+            self.assertEqual(match(title, game=generic), [expected])
+        self.assertEqual(match("Desert", "Steam App ID: 17480", game=generic+" 2"), [2229850])
+        self.assertEqual(match("Red Alert 2", "Steam App ID: 17480", game=generic), [17480])
+        for other in ["Red Alert 4", "Red Alert 20", "Red Alert", "Red Alert #2", "Red Alert | 2"]:
+            self.assertEqual(match(other), [])
+            self.assertEqual(match("", game=other), [])
+        games[2229850] = "Unrelated"
+        self.assertEqual(SteamMatcher(games).match("Red Alert 2"), [])
+
+    def test_article_and_recommendations_do_not_override_evidence(self):
+        match = SteamMatcher({1:"The Exodus", 2:"Exodus", 3:"EXODUS"}).match
+        self.assertEqual(match("I Played The EXODUS Demo"), [])
+        self.assertEqual(match("The Exodus of the Horde", game="Warcraft III"), [])
+        self.assertEqual(match("The Exodus", game="The Exodus"), [1])
+        self.assertEqual(self.match("Elden Ring", "Watch next: https://store.steampowered.com/app/10/"), [30])
+
+    def test_edition_aliases_in_title_and_ties(self):
+        match = SteamMatcher({1:"Grand Theft Auto V Enhanced", 2:"Grand Theft Auto IV: The Complete Edition"}).match
+        self.assertEqual(match("Grand Theft Auto V gameplay"), [1])
+        self.assertEqual(match("Grand Theft Auto 5 Enhanced"), [1])
+        self.assertEqual(match("Grand Theft Auto IV"), [2])
+        self.assertEqual(match("Grand Theft Auto VI"), [])
+        match = SteamMatcher({1:"The Grand Adventure Enhanced", 2:"The Grand Adventure Special Edition",
+                              3:"Different Title"}).match
+        self.assertEqual(match("Different Title", game="The Grand Adventure"), [])
+
     def test_description_ids_override_title_in_order(self):
         description = ("https://store.steampowered.com/app/20/Hades_II/?l=english\n"
                        "Steam App ID: 10\nSteamAppID=20\nstore.steampowered.com/app/60\n"

@@ -6,7 +6,7 @@ import unicodedata
 
 _PROFILE_SIZE = 16
 _RECOMMENDATIONS = re.compile(
-    r"(?m)\bwatch[ \t]+next[ \t]*[:→➡–—-]|^[^\w\n]*watch[ \t]+next[^\w\n]*$")
+    r"(?im)\bwatch[ \t]+next[ \t]*[:→➡–—-]|^[^\w\n]*watch[ \t]+next[^\w\n]*$")
 _NOISE = re.compile(
     r"(?im)^[^\w\n]*(?:subscribe|follow me|join (?:my|our) discord|support (?:me|the channel)"
     r"|sponsored by|my socials|affiliate links)\b[^\n]*"
@@ -28,11 +28,16 @@ _STOP = frozenset("""
 """.split())
 
 
+def before_recommendations(text):
+    section = _RECOMMENDATIONS.search(text)
+    return text[:section.start()] if section else text
+
+
 def _terms(text, *, video=False):
     # dict order is the tie-breaker for equally rare terms in the store copy.
     text = unicodedata.normalize("NFKC", text or "").casefold()
-    if video and (section := _RECOMMENDATIONS.search(text)):
-        text = text[:section.start()]
+    if video:
+        text = before_recommendations(text)
     return dict.fromkeys(w for w in _WORD.findall(_NOISE.sub(" ", text))
                          if w.isalpha() and w not in _STOP).keys()
 

@@ -66,7 +66,7 @@ class SteamCollectionTest(unittest.TestCase):
             return node
         contents.update(card("Different game", "2027"))
         self.assertNotIn("GameYear", yt.description_details(item))
-        contents.update(card("Exodus", "2027"))
+        contents.update(card(" EXODUS ", " 2027 "))
         with patch.object(yt, "fetch", return_value=item) as fetch:
             result = yt.enrich({"video_id": NEW}, {}, matcher=SteamMatcher(games))
         self.assertEqual(result["steam_appids"], [3230960])
@@ -164,6 +164,7 @@ class SteamCollectionTest(unittest.TestCase):
         self.assertEqual(fetch.call_count, 1)
 
     def test_worker_plan_mixed_results_and_retry(self):
+        self.enterContext(patch.object(batch, "retry_context", return_value={}))
         self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
         self.enterContext(patch.object(batch, "sleep"))
         self.enterContext(patch.object(batch, "discover", return_value=playlist(NEW, SECOND, THIRD, KNOWN, OLDER)))
@@ -245,6 +246,7 @@ class SteamCollectionTest(unittest.TestCase):
         self.assertEqual(restored.record()["videos"], [])
 
     def test_date_retries_do_not_move_observation_across_utc_midnight(self):
+        self.enterContext(patch.object(batch, "retry_context", return_value={}))
         first = "2026-12-24T23:59:45+00:00"
         later = "2026-12-25T00:10:00+00:00"
         item = metadata(NEW, "Marble Forest", "")

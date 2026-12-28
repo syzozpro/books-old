@@ -389,10 +389,11 @@ def description_details(data):
         years = set()
         for card in description_nodes(data, CARD_ROWS):
             parts = description_nodes(card, "metadataRows/metadataParts/text")
-            text = [part.get("content") for part in parts if isinstance(part, dict)]
-            if (len(text) == 2 and text[0] == result["Game"] and isinstance(text[1], str)
-                    and re.fullmatch(r"(?:19|20)[0-9]{2}", text[1])):
-                years.add(int(text[1]))
+            text = [p["content"].strip() for p in parts
+                    if isinstance(p, dict) and isinstance(p.get("content"), str)]
+            if text and unicodedata.normalize("NFKC", text[0]).casefold() == unicodedata.normalize(
+                    "NFKC", result["Game"]).casefold():
+                years.update(int(value) for value in text[1:] if re.fullmatch(r"(?:19|20)[0-9]{2}", value))
         if len(years) == 1:
             result["GameYear"] = years.pop()
     return result
@@ -556,6 +557,11 @@ class NoRegularVideos(ValueError):
 def is_videos_tab(tab):
     url = tab.get("endpoint", {}).get("commandMetadata", {}).get("webCommandMetadata", {}).get("url", "")
     return tab.get("title") == "Videos" or urlsplit(url).path.rstrip("/").endswith("/videos")
+
+
+def retry_context(path):
+    """A checkpoint already contains the upload list and channel counts."""
+    return embedded(fetch(path + "/videos?hl=en&gl=US"), r'"INNERTUBE_CONTEXT":')
 
 
 def discover(path, limit, *, counts_only=False):

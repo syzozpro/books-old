@@ -57,7 +57,8 @@ class VerifySyncTest(unittest.TestCase):
             return dict(row, views=9, release_date="2026-12-01" if row["video_id"] != "new00000002" else None,
                         steam_appids=[87435, 81234] if row["video_id"] == NEW else [])
 
-        with patch.object(batch, "discover", side_effect=discover), patch.object(batch, "enrich", enrich), \
+        with patch.object(batch, "retry_context", return_value={}), \
+             patch.object(batch, "discover", side_effect=discover), patch.object(batch, "enrich", enrich), \
              patch.object(batch, "video_views", side_effect=[0, requests.Timeout(), 7]), \
              patch.object(batch, "video_info", side_effect=requests.Timeout()), redirect_stdout(StringIO()):
             for slot in range(2):

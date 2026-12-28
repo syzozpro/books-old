@@ -4,6 +4,8 @@ from collections.abc import Mapping
 import re
 import unicodedata
 
+from socials.description_match import before_recommendations
+
 
 _APP = re.compile(
     r"""(?<![\w./@=-])
@@ -63,9 +65,50 @@ _SEQUEL_POSSESSIVE = re.compile(r"\b(\d+|[ivx]{1,5})['’]s\b", re.I)
 
 _EDITION = re.compile(
     r" (?:enhanced(?: edition)?|definitive edition|game of the year edition|"
-    r"anniversary edition|special edition|complete edition|deluxe edition|"
-    r"ultimate edition|remastered(?: edition)?|director s cut)$"
+    r"anniversary edition|special edition|(?:the )?complete edition|deluxe edition|"
+    r"ultimate edition|remastered(?: edition)?|directors cut)$"
 )
+
+# YouTube identifies the individual games, Steam sells the original and
+# expansion together. Never use an alias if the corresponding listing changes.
+_RED_ALERT = (
+    (2229840, "command conquer red alert counterstrike and the aftermath"),
+    (2229850, "command conquer red alert 2 and yuris revenge"),
+    (17480, "command conquer red alert 3"),
+    (24800, "command conquer red alert 3 uprising"),
+)
+_RA_PREFIX = r"(?:(?:command (?:and )?conquer|c c|cnc) )?red alert"
+_RA_CARD = re.compile(_RA_PREFIX + r" ?(1|2|3|ii|iii)?(?: (?:and )?(yuris revenge|uprising))?$")
+_RA_TITLE = re.compile(r"\bred[\s-]+alert[\s-]*(\d+|[ivx]+)\b(?:[\s:|–—-]+(uprising))?")
+
+
+def _red_alert(title, label):
+    card = _RA_CARD.fullmatch(label)
+    if label == "yuris revenge":
+        return 2229850
+    if card and card[1]:
+        number = _ROMAN.get(card[1], card[1])
+        if card[2] and (number, card[2]) not in {("2", "yuris revenge"), ("3", "uprising")}:
+            return None
+        return {"1": 2229840, "2": 2229850, "3": 24800 if card[2] else 17480}[number]
+    # The generic franchise card is used even on RA2 and Uprising videos.
+    # Prefer an explicit installment over that label, never infer one from
+    # "red alert" by itself in a video title.
+    if card and card[2]:
+        return 2229850 if card[2] == "yuris revenge" else 24800
+    if "red" not in title and "yuris revenge" not in title:
+        return None
+    versions = {(_ROMAN.get(m[1], m[1]), m[2]) for m in _RA_TITLE.finditer(title)}
+    if len(versions) == 1:
+        version, expansion = versions.pop()
+        return {"1": 2229840, "2": 2229850, "3": 24800 if expansion else 17480}.get(version)
+    if versions:
+        return None
+    if re.search(r"\byuris revenge\b", title):
+        return 2229850
+    if card and re.search(r"\bred[\s-]+alert\b", title):
+        return 2229840
+    return None
 
 
 class SteamMatcher:
@@ -98,8 +141,9 @@ class SteamMatcher:
                 base = words[:-suffix[0].count(" ")]
                 if len(base) >= 3:
                     key = _key(base)
-                    if self._editions.setdefault(key, appid) != appid:
-                        self._editions[key] = None
+                    self._editions.setdefault(key, set()).add(appid)
+                    suffix_key = key + suffix[0]
+                    self._editions.setdefault(suffix_key, set()).add(appid)
             if "|" in normalized or _METADATA.search(normalized) or _SEQUEL_POSSESSIVE.search(name):
                 self._literal[normalized] = _key(_WORDS.findall(normalized))
             frequency.update(set(_WORDS.findall(normalized)))
@@ -117,6 +161,14 @@ class SteamMatcher:
                 if existing != appid:
                     self._ambiguous.setdefault(key, {existing}).add(appid)
                 self._starts[words[0]].add(len(words))
+        self._red_alert_ids = {i for i, key in _RED_ALERT
+                               if self._names.get(key) == i and key not in self._ambiguous}
+        for key, candidates in self._editions.items():
+            if key not in self._names:
+                self._names[key] = min(candidates)
+                if len(candidates) > 1:
+                    self._ambiguous[key] = candidates
+                self._starts[key.split()[0]].add(len(key.split()))
         # A standalone word shared by many catalog titles ("From", "Iron")
         # is ambiguous without corroboration. Never test the surrounding words.
         self._common = set(getattr(games, "common_terms", ()))
@@ -142,8 +194,9 @@ class SteamMatcher:
             return None
         if key in self._names:
             return self._names[key]
-        if key in self._editions:
-            return self._editions[key]
+        if (self._red_alert_ids and not re.search(r"[#|│┃║∣]", game)
+                and (alias := _red_alert("", key)) in self._red_alert_ids):
+            return alias
         # The PC edition on Steam includes INTERGRADE in its store title.
         if key == "final fantasy vii remake":
             edition = "final fantasy vii remake intergrade"
@@ -155,7 +208,7 @@ class SteamMatcher:
         """Try YouTube's Game label, then Steam links, title and description evidence."""
         if isinstance(game, str) and (tagged := self._tagged_game(game, game_year)):
             return [tagged]
-        linked = dict.fromkeys(appid for m in _APP.finditer(description or "")
+        linked = dict.fromkeys(appid for m in _APP.finditer(before_recommendations(description or ""))
                                if (appid := int(m[1])) in self._ids)
         if linked:
             return list(linked)
@@ -166,6 +219,10 @@ class SteamMatcher:
                 return self._descriptions.match(title or "", description, candidates)
             return []
         normalized = _normalize(title or "").strip()
+        if self._red_alert_ids and ("alert" in normalized or "yuris revenge" in normalized):
+            alias = _red_alert(normalized, title_key(game or ""))
+            if alias in self._red_alert_ids:
+                return [alias]
         literal = self._literal.get(normalized)
         if literal and literal not in self._ambiguous and " " in literal:
             return [self._names[literal]]
@@ -185,8 +242,13 @@ class SteamMatcher:
                           if w not in _ROMAN and _EXCESS.search(w)})
             if any(" " in name for name in corrected):
                 names = corrected
+        # "The EXODUS demo" may refer to one of many games called Exodus.
+        # An article alone cannot disambiguate them from a game called The Exodus.
         ids = [self._names[name] for name in names if name not in self._ambiguous
-               and name not in self._common]
+               and name not in self._common and not (
+                   name.partition(" ")[0] in {"the", "a", "an"}
+                   and name.partition(" ")[2] in self._ambiguous
+                   and name != title_key(title or ""))]
         if ids:
             return list(dict.fromkeys(ids))
         if self._descriptions and description:

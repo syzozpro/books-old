@@ -16,7 +16,7 @@ from urllib3.util.retry import Retry
 from catalog_pipeline.artifact_crypto import transform
 from socials.collect_channel import (
     CHANNELS_PER_JOB, JOB_COUNT, MAX_REQUESTS, NoRegularVideos, channel_path, discover, enrich, local,
-    video_date, video_info, video_views,
+    retry_context, video_date, video_info, video_views,
 )
 from socials.inventory import split_videos
 
@@ -170,12 +170,13 @@ class Sample:
             if self.context is None and (vid in self.known or self.matcher is not None):
                 if context_error is None:
                     try:
-                        self.context = discover(self.path, 100, counts_only=True)[1]
+                        self.context = retry_context(self.path)
                     except Exception as exc:
                         context_error = self.failure(exc)
                 if context_error:
                     if previous is None:
-                        self.errors[vid] = context_error
+                        # A missing channel page says nothing about this video.
+                        self.errors.setdefault(vid, "context_" + context_error)
                     continue
             try:
                 if previous:
@@ -237,11 +238,16 @@ class Sample:
 
 def collect_pass(samples, number):
     pending = [s for s in samples if not number or s.needs_retry()]
+    held = 0
     if number and pending:
-        wait_for = max(RETRY_SECONDS, max(s.retry_after for s in pending) - time())
-        if wait_for > 80 * 60:
+        now = time()
+        ready = [s for s in pending if s.retry_after <= now + 80 * 60]
+        if not ready:
             print("Retry delay exceeds job budget. Preserving outstanding items.", flush=True)
             return dict(attempted=0, outstanding=len(pending), deferred=True)
+        held = len(pending) - len(ready)
+        pending = ready
+        wait_for = max(RETRY_SECONDS, max(s.retry_after for s in pending) - now)
         print(f"Follow-up job {number}: {len(pending)} channels, waiting {wait_for:.1f}s", flush=True)
         sleep(wait_for)
     with ThreadPoolExecutor(max_workers=min(MAX_REQUESTS, CHANNELS_PER_JOB),
@@ -253,7 +259,8 @@ def collect_pass(samples, number):
             failed += int(jobs[job].error not in (None, SKIPPED))
             if attempted % 50 == 0:
                 print(f"Job {number}: {attempted}/{len(pending)} checked, {failed} failed", flush=True)
-    return dict(attempted=len(pending), outstanding=sum(s.needs_retry() for s in samples))
+    return dict(attempted=len(pending), outstanding=sum(s.needs_retry() for s in samples),
+                **({"held": held} if held else {}))
 
 
 def restore(slot, dest, key, run_id, number, paths, inventory=None, *, expired=None, matcher=None):
