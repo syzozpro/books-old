@@ -60,9 +60,13 @@ class Sample:
         self.error = self.blocked = None
         self.refused = None
         self.retry_after = 0
+        # One counter per worker pass. Restored errors and deferred IDs are not HTTP responses.
+        self.responses = Counter()
 
     def failure(self, exc):
         code = reason(exc)
+        if code in ("http_403", "http_429"):
+            self.responses[code] += 1
         if code in BLOCKED:
             self.blocked = code
         if self.incremental and code in REFUSED:
@@ -288,6 +292,7 @@ def run(slot, inputs, dest, key, run_id, number=0, *, inventory=None, expired=No
     print(f"Slot {slot}: {len(samples)} assigned, up to {min(MAX_REQUESTS, CHANNELS_PER_JOB)} "
           "concurrent requests, one per channel", flush=True)
     progress = collect_pass(samples, number)
+    responses = {code: sum(s.responses[code] for s in samples) for code in ("http_403", "http_429")}
     remaining = progress['outstanding']
     retry = bool(remaining and number < RETRY_PASSES and not progress.get('deferred'))
     with gzip.open(dest, "wt", encoding="utf8", compresslevel=3) as out:
@@ -324,7 +329,7 @@ def run(slot, inputs, dest, key, run_id, number=0, *, inventory=None, expired=No
     transform(dest, f"results-{slot}.enc", key, f"socials-{run_id}-{slot}-{number}")
     report = dict(slot=slot, seconds=round(perf_counter()-start, 2), totals=totals,
                   zero_readings=not totals["exact"],
-                  failures=failures, round=number, progress=progress, retry=retry)
+                  failures=failures, responses=responses, round=number, progress=progress, retry=retry)
     if inventory is not None:
         report["run_attempt"] = int(os.environ.get("GITHUB_RUN_ATTEMPT", "1"))
     Path(f"summary-{slot}.json").write_text(json.dumps(report))

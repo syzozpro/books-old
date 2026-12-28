@@ -159,6 +159,7 @@ def verify(directory, inventory, key, run_id, *, games, expired, out):
     paths = list(inventory)
     host = HostImport(out, inventory, expired)
     primary, final = Counter(), Counter()
+    responses = {"http_403": 0, "http_429": 0}
     passes = [Counter(jobs=0, attempted=0, outstanding=0, deferred=0) for _ in range(RETRY_PASSES + 1)]
     outstanding = 0
     visited = set()
@@ -174,6 +175,11 @@ def verify(directory, inventory, key, run_id, *, games, expired, out):
                 if (report["slot"], report["round"]) != (slot, number):
                     raise ValueError("Mismatched Socials pass")
                 totals = pass_totals(report, len(assigned))
+                for code in responses:
+                    value = report["responses"][code]
+                    if not count(value):
+                        raise ValueError("Invalid response count")
+                    responses[code] += value
                 progress = report["progress"]
                 deferred = progress.get("deferred", False)
                 attempted, remaining = progress["attempted"], progress["outstanding"]
@@ -207,7 +213,7 @@ def verify(directory, inventory, key, run_id, *, games, expired, out):
     check_extra_passes(directory, visited)
     known = sum(map(len, inventory.values()))
     return dict(slots=JOB_COUNT, primary=primary, totals={k: final[k] for k in METRICS}, exported=host.counts,
-                known=known, unrefreshed=known - final["refreshed"], outstanding=outstanding,
+                known=known, unrefreshed=known - final["refreshed"], outstanding=outstanding, responses=responses,
                 retry_jobs=sum(p["jobs"] for p in passes[1:]), passes=[p for p in passes if p["jobs"]])
 
 
@@ -240,6 +246,8 @@ def main():
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
             print(f"### Socials sync · {JOB_COUNT} partitions · {result['retry_jobs']} retry jobs", file=out)
+            print(f"HTTP responses across all passes · {result['responses']['http_429']} rate limits (429) · "
+                  f"{result['responses']['http_403']} refusals (403) · deferred checks excluded\n", file=out)
             print("|Pass|Complete|Partial|Failed|Skipped|New|Refreshed|Missing counts|Missing dates|", file=out)
             print("|---|---:|---:|---:|---:|---:|---:|---:|---:|", file=out)
             for name, t in (("Initial", result["primary"]), ("Final", totals)):

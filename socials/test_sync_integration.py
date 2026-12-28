@@ -138,6 +138,7 @@ class SyncIntegrationTest(unittest.TestCase):
         verify_sync.main()
         report = json.loads(Path("summary.json").read_bytes())
         self.assertEqual(report["retry_jobs"], 1)
+        self.assertEqual(report["responses"], {"http_403": 0, "http_429": 1})
         self.assertEqual(report["primary"]["missing_dates"], 2)
         self.assertEqual(report["primary"]["dated"], 2)
         self.assertEqual(report["primary"]["estimated_dates"], 1)
