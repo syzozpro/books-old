@@ -42,6 +42,31 @@ class SteamMatchTest(unittest.TestCase):
         self.assertEqual(self.match("Stardew Valley vs Terraria | Hades II review"), [120, 130, 20])
         self.assertEqual(self.match("My first ELDEN RING run"), [30])
 
+    def test_joined_catalog_hyphen_and_ambiguous_compounds(self):
+        games = {241930: "Middle-earth™: Shadow of Mordor™", 99: "Another Game"}
+        title = "MiddleEarth Shadow of Mordor Gameplay 4 (No Commentary)"
+        matcher = SteamMatcher(games)
+        self.assertEqual(matcher.match(title), [241930])
+        self.assertEqual(matcher.match(title, "Steam App ID: 99"), [99])
+        self.assertEqual(matcher.match("Middle Earth Shadow of Mordor review"), [241930])
+        self.assertEqual(matcher.match("AnotherGame gameplay"), [])
+        games[100] = "MiddleEarth Shadow of Mordor"
+        self.assertEqual(SteamMatcher(games).match(title), [])
+
+    def test_unicode_separators_and_versions(self):
+        for separator in ("│", "┃", "║", "｜"):
+            self.assertEqual(self.match(f"Terraria {separator} New adventure"), [130])
+            self.assertEqual(self.match(f"Stardew {separator} Valley"), [])
+        self.assertEqual(self.match("Terraria 1.4.3.2 - 500 Finches vs ALL Bosses"), [130])
+        self.assertEqual(self.match("Terraria v1.4 Gameplay"), [130])
+        self.assertEqual(self.match("Portal 2 version 1.5"), [50])
+        self.assertEqual(self.match("Portal 3 gameplay"), [])
+
+    def test_episode_and_platform_labels_do_not_displace_game(self):
+        matcher = SteamMatcher({1: "Monster Truck", 2: "BeamNG.drive", 3: "Swim", 4: "Call of Duty"})
+        self.assertEqual(matcher.match("Cars vs Bus, Monster Truck #4 – BeamNG Drive"), [2])
+        self.assertEqual(matcher.match("Swim, KILL AND RUN | Call of Duty PS5 4K"), [4])
+
     def test_most_specific_and_collisions(self):
         self.assertEqual(self.match("Portal 2 walkthrough | Portal gameplay"), [50, 40])
         self.assertEqual(self.match("Hollow Knight - Silksong gameplay"), [190])

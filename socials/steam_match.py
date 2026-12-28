@@ -13,13 +13,15 @@ _APP = re.compile(
     )
     ([1-9][0-9]{0,9})(?=$|[\s/?#)\]>"']|[.,;:!](?:\s|$))""", re.I | re.X)
 _WORDS = re.compile(r"[^\W_]+")
-_MARKS = str.maketrans("", "", "®™©'’")
+_MARKS = str.maketrans("│┃║∣", "||||", "®™©'’")
+_COMPOUND = re.compile(r"(?<=[^\W\d_]{2})[-‐](?=[^\W\d_]{2})")
 _BREAK = re.compile(r"[-–—|:;,/+&!?()\[\]{}【】「」]")
 _SUBTITLE = re.compile(r"[:–—]|\s-\s")
 # Preserve a boundary where video metadata appeared. A timestamp or rating
 # after a title must not turn the game into its numbered sequel.
 _METADATA = re.compile(
     r"\b(?:\d{3,4}[pi](?:\d{2,3})?|\d{2,3}\s*(?:fps|hz)|[48]k(?:\d{2,3})?"
+    r"|ps[345]|v(?:ersion)?\s*\d+(?:\.\d+)+|\d+(?:\.\d+){2,}"
     r"|\d{1,2}:[0-5]\d(?::[0-5]\d)?|(?:10|\d)(?:\.\d+)?\s*/\s*10"
     r"|(?:gameplay|reveal|launch|story|cinematic|announcement)\s+trailer"
     r"|(?:with|without)\s+mods?|speed\s+run)\b")
@@ -69,7 +71,7 @@ def _evidence(title, tokens, words, start, end):
         return 0
     left_break, right_break = _BREAK.search(left), _BREAK.search(right)
     cue = ((before in _BEFORE and not left_break) or (after in _AFTER and not right_break)
-           or "#" in right or "+" in left + right or "&" in left + right)
+           or "+" in left + right or "&" in left + right)
     isolated = ((not before or left_break or before in _BEFORE)
                 and (not after or right_break or after in _AFTER or "#" in right))
     if len(phrase) == 1 and (not isolated or (before and length < 6 and not cue)):
@@ -89,7 +91,7 @@ def _evidence(title, tokens, words, start, end):
         return 3
     if not isolated:
         return 0
-    return 2 if sum(w not in _LABELS for w in phrase) >= 2 else 1
+    return 2 if "#" not in right and sum(w not in _LABELS for w in phrase) >= 2 else 1
 
 
 class SteamMatcher:
@@ -104,14 +106,20 @@ class SteamMatcher:
             if type(appid) is not int or not 1 <= appid < 2**32 or not isinstance(name, str):
                 raise ValueError("Invalid Steam game")
             self._ids.add(appid)
-            words = _WORDS.findall(_normalize(name))
-            if not words:
-                continue
-            key = _key(words)
-            # Retain ambiguous names as blockers for shorter overlapping titles.
-            if self._names.setdefault(key, appid) != appid:
-                self._names[key] = None
-            lengths.add(len(words))
+            normalized = _normalize(name)
+            # Join only catalog hyphens inside words (Middle-earth → MiddleEarth).
+            # Never join arbitrary neighboring words or split arbitrary compounds.
+            joined = _COMPOUND.sub("", normalized) if "-" in normalized or "‐" in normalized else normalized
+            variants = (normalized, joined) if joined != normalized and len(joined) >= 7 else (normalized,)
+            for variant in variants:
+                words = _WORDS.findall(variant)
+                if not words:
+                    continue
+                key = _key(words)
+                # Retain ambiguous names as blockers for shorter overlapping titles.
+                if self._names.setdefault(key, appid) != appid:
+                    self._names[key] = None
+                lengths.add(len(words))
         self._lengths = sorted(lengths, reverse=True)
 
     def match(self, title, description=""):
