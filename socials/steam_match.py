@@ -61,6 +61,13 @@ _EXCESS = re.compile(r"([^\W\d_])\1{2,}")
 _SEQUEL_POSSESSIVE = re.compile(r"\b(\d+|[ivx]{1,5})['’]s\b", re.I)
 
 
+_EDITION = re.compile(
+    r" (?:enhanced(?: edition)?|definitive edition|game of the year edition|"
+    r"anniversary edition|special edition|complete edition|deluxe edition|"
+    r"ultimate edition|remastered(?: edition)?|director s cut)$"
+)
+
+
 class SteamMatcher:
     def __init__(self, games):
         """Accept {appid: name} or an iterable of game records."""
@@ -69,6 +76,7 @@ class SteamMatcher:
         self._ids = set()
         self._names = {}
         self._titles = {}
+        self._editions = {}
         self._literal = {}
         self._ambiguous = {}
         self._descriptions = None
@@ -84,6 +92,14 @@ class SteamMatcher:
             self._ids.add(appid)
             self._titles[appid] = name
             normalized = _normalize(name)
+            # Only strip a known edition suffix. Never truncate a subtitle or sequel.
+            words = _WORDS.findall(normalized)
+            if len(words) >= 4 and (suffix := _EDITION.search(" ".join(words))):
+                base = words[:-suffix[0].count(" ")]
+                if len(base) >= 3:
+                    key = _key(base)
+                    if self._editions.setdefault(key, appid) != appid:
+                        self._editions[key] = None
             if "|" in normalized or _METADATA.search(normalized) or _SEQUEL_POSSESSIVE.search(name):
                 self._literal[normalized] = _key(_WORDS.findall(normalized))
             frequency.update(set(_WORDS.findall(normalized)))
@@ -126,6 +142,8 @@ class SteamMatcher:
             return None
         if key in self._names:
             return self._names[key]
+        if key in self._editions:
+            return self._editions[key]
         # The PC edition on Steam includes INTERGRADE in its store title.
         if key == "final fantasy vii remake":
             edition = "final fantasy vii remake intergrade"

@@ -36,6 +36,21 @@ class SteamMatchTest(unittest.TestCase):
         self.assertEqual(match("", game="Final Fantasy VII"), [])
         self.assertEqual(self.match("", game="Final Fantasy VII Remake"), [])
 
+    def test_card_edition_suffix_only_after_whole_title(self):
+        games = {3240220: "Grand Theft Auto V Enhanced", 2: "Another Game",
+                 3: "Grand Theft Auto IV", 4: "Grand Theft Auto VI: Other Story",
+                 5: "Portal 2 Enhanced", 6: "A Small World Definitive Edition"}
+        match = SteamMatcher(games).match
+        self.assertEqual(match("Another Game", game="Grand Theft Auto V", game_year=2013), [3240220])
+        self.assertEqual(match("", game="Grand Theft Auto 5"), [3240220])
+        self.assertEqual(match("", game="A Small World"), [6])
+        for label in ("Grand Theft Auto", "Grand Theft Auto VI", "Portal 2"):
+            self.assertEqual(match("", game=label), [])
+        games[7] = "Grand Theft Auto V Special Edition"
+        self.assertEqual(SteamMatcher(games).match("", game="Grand Theft Auto V"), [])
+        games[8] = "Grand Theft Auto V"
+        self.assertEqual(SteamMatcher(games).match("", game="Grand Theft Auto V"), [8])
+
     def test_description_ids_override_title_in_order(self):
         description = ("https://store.steampowered.com/app/20/Hades_II/?l=english\n"
                        "Steam App ID: 10\nSteamAppID=20\nstore.steampowered.com/app/60\n"
