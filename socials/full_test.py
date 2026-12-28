@@ -84,6 +84,7 @@ def run(slot, inputs, dest, key, run_id):
                 missing = len(result["errors"])
                 totals[result["source"]] += 1
                 totals["exact"] += n
+                totals["dated"] += sum(bool(v["release_date"]) for v in result["videos"])
                 totals["missing"] += missing
                 totals["short"] += int(n + missing < 100)
                 totals["partial" if missing else "complete"] += 1

@@ -2,7 +2,7 @@
 import argparse
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -24,8 +24,9 @@ JOB_COUNT = 60
 CHANNELS_PER_JOB = 50
 MAX_REQUESTS = 100
 PAGE_SIZE = 30
-VIDEO_DETAILS = "/youtubei/v1/player?prettyPrint=false&fields=videoDetails(videoId,title,viewCount,thumbnail)"
-VIEW_COUNT = ("/youtubei/v1/updated_metadata?prettyPrint=false&fields="
+VIDEO_DETAILS = ("/youtubei/v1/player?prettyPrint=false&fields=videoDetails(videoId,title,viewCount,thumbnail),"
+                 "microformat/playerMicroformatRenderer/publishDate")
+VIDEO_STATS = ("/youtubei/v1/updated_metadata?prettyPrint=false&fields=actions/updateDateTextAction/dateText,"
               "frameworkUpdates/entityBatchUpdate/mutations/payload/"
               "viewCountEntity(viewCountNumber,unlabeledViewCountValue)")
 PAGE_FIELDS = (
@@ -177,8 +178,26 @@ def playlist_videos(channel_id, limit):
     return list(rows.values())
 
 
-def exact_views(video_id, context):
-    data = fetch(VIEW_COUNT, {"context": context, "videoId": video_id})
+def release_date(value):
+    """Use the date YouTube displays, never the collection time or relative age."""
+    if isinstance(value, dict):
+        value = value.get("simpleText") or "".join(r.get("text", "") for r in value.get("runs", []))
+    if not isinstance(value, str):
+        return None
+    try:
+        if re.match(r"^\d{4}-\d\d-\d\d(?:T|$)", value):
+            return date.fromisoformat(value[:10]).isoformat()
+        match = re.search(r"\b([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})\b", value)
+        if match:
+            fmt = "%b" if len(match[1]) == 3 else "%B"
+            return datetime.strptime(" ".join(match.groups()), fmt + " %d %Y").date().isoformat()
+    except ValueError:
+        pass
+    return None
+
+
+def video_stats(video_id, context):
+    data = fetch(VIDEO_STATS, {"context": context, "videoId": video_id})
     entity = find(data, "viewCountEntity") or {}
     value = entity.get("viewCountNumber")
     if value is None:
@@ -187,7 +206,8 @@ def exact_views(video_id, context):
             value = text.replace(",", "")
     if not re.fullmatch(r"[0-9]+", str(value)):
         raise ValueError("Missing exact views")
-    return int(value)
+    action = find(data, "updateDateTextAction") or {}
+    return {"views": int(value), "release_date": release_date(action.get("dateText"))}
 
 
 def video_record(video_id, player):
@@ -201,6 +221,7 @@ def video_record(video_id, player):
         "video_id": video_id,
         "title": details["title"],
         "views": int(details["viewCount"]),
+        "release_date": release_date(find(player.get("microformat"), "publishDate")),
         "thumbnail_url": max(images, key=lambda img: img.get("width", 0))["url"],
         "video_url": SITE + path,
     }
@@ -208,7 +229,7 @@ def video_record(video_id, player):
 
 def watch_record(video_id, html):
     try:
-        return video_record(video_id, embedded(html, r"\bytInitialPlayerResponse\s*="))
+        video = video_record(video_id, embedded(html, r"\bytInitialPlayerResponse\s*="))
     except ValueError:
         # The public view counter can be present even without player details.
         data = initial_data(html)
@@ -220,8 +241,16 @@ def watch_record(video_id, html):
         if current != video_id or not title or not views.isdigit():
             raise ValueError(f"Missing exact public metadata for {video_id}") from None
         return {"video_id": video_id, "title": title, "views": int(views),
+                "release_date": release_date(primary.get("dateText")),
                 "thumbnail_url": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
                 "video_url": f"{SITE}/watch?v={video_id}"}
+    if not video["release_date"] and "ytInitialData" in html:
+        try:
+            primary = find(initial_data(html).get("contents"), "videoPrimaryInfoRenderer") or {}
+            video["release_date"] = release_date(primary.get("dateText"))
+        except ValueError:
+            pass
+    return video
 
 
 def video_info(video_id, context, watch_only=False):
@@ -305,7 +334,7 @@ def enrich(row, context, watch_only=False):
     vid = row["video_id"]
     if "title" in row and not watch_only:
         try:
-            return {**row, "views": exact_views(vid, context)}
+            return {**row, **video_stats(vid, context)}
         except ValueError:
             # A rounded listing value is never a substitute for a reading.
             watch_only = True

@@ -42,6 +42,7 @@ jobs:
           python -u - <<'PY'
           import json
           import os
+          from datetime import date
           from pathlib import Path
           from time import perf_counter
           from collect_channel import parse_channels, run_batch
@@ -58,18 +59,22 @@ jobs:
           print(f"Collection time: {elapsed:.2f}s, failed channels: {failed}")
           seen = set()
           channels = set()
+          dated = 0
           for file in Path(".").glob("*.json"):
               result = json.loads(file.read_text(encoding="utf-8"))
               channel = result["channel"]
               channels.add(channel["channel_id"])
               for video in result["videos"]:
                   vid = video["video_id"]
+                  if video["release_date"]:
+                      date.fromisoformat(video["release_date"])
+                      dated += 1
                   if (not video["title"] or not video["thumbnail_url"].startswith("https://")
                           or video["video_url"] != "https://www.youtube.com/watch?v=" + vid
                           or type(video["views"]) is not int or video["views"] < 0 or vid in seen):
                       raise SystemExit(f"Invalid or duplicate video in {file.name}")
                   seen.add(vid)
-          summary = f"{len(channels)}/{len(paths)} channels, {len(seen)} unique videos in {elapsed:.2f}s"
+          summary = f"{len(channels)}/{len(paths)} channels, {len(seen)} unique videos in {elapsed:.2f}s, {dated} release dates"
           print(summary)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
               print(summary, file=out)
