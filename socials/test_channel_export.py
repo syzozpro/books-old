@@ -1,4 +1,6 @@
 import json
+from datetime import date
+from socials.activity import classify, cutoff
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -15,6 +17,23 @@ def sample(handle, observed, identity="source"):
 
 
 class ChannelExportTest(unittest.TestCase):
+    def test_calendar_months_and_latest_published_video(self):
+        today = date(2026, 12, 28)
+        self.assertEqual(cutoff(date(2024, 5, 31)), date(2024, 2, 29))
+        self.assertEqual(classify(["2026-09-28"], today)[0], "inactive")
+        self.assertEqual(classify(["2025-01-01","2026-09-29","2027-01-01"], today),
+                         ("active","2026-09-29"))
+        for dates in ([], [None, "2026-01-01"], ["2027-01-01"]):
+            self.assertEqual(classify(dates, today)[0], "unknown")
+
+    def test_inactive_channels_cannot_reenter_through_a_later_export(self):
+        old = sample("old", "2026-12-28", "old")
+        old["videos"] = [{"release_date":"2026-09-28"}]
+        uncertain = sample("uncertain", "2026-12-28", "uncertain")
+        uncertain["videos"] = [{"release_date":"2026-01-01","release_date_estimated":True}]
+        rows = channel_rows([old, uncertain], as_of=date(2026,12,28))
+        self.assertEqual([r["id"] for r in rows], ["uncertain"])
+
     def test_only_catalog_fields_and_latest_alias(self):
         rows = channel_rows([sample("current", "2026-12-28"), sample("old", "2026-12-27"),
                              {"path": "/@bad", "error": "http_404"},
