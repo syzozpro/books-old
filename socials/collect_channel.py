@@ -25,6 +25,9 @@ CHANNELS_PER_JOB = 50
 MAX_REQUESTS = 50
 PAGE_SIZE = 30
 VIDEO_DETAILS = "/youtubei/v1/player?prettyPrint=false&fields=videoDetails(videoId,title,viewCount,thumbnail)"
+VIEW_COUNT = ("/youtubei/v1/updated_metadata?prettyPrint=false&fields="
+              "frameworkUpdates/entityBatchUpdate/mutations/payload/"
+              "viewCountEntity(viewCountNumber,unlabeledViewCountValue)")
 PAGE_FIELDS = (
     "onResponseReceivedActions/appendContinuationItemsAction/continuationItems("
     "richItemRenderer/content(lockupViewModel/contentId,videoRenderer/videoId),"
@@ -101,7 +104,7 @@ def browse(context, token, fields=None):
                  {"context": context, "continuation": token})
 
 
-def latest_ids(items, context, limit, requests_pool):
+def latest_ids(items, context, limit):
     ids, tokens = set(), set()
     while True:
         token = None
@@ -122,10 +125,55 @@ def latest_ids(items, context, limit, requests_pool):
         if token in tokens:
             raise ValueError("Repeated page while loading videos")
         tokens.add(token)
-        page = requests_pool.submit(browse, context, token, PAGE_FIELDS).result()
+        page = browse(context, token, PAGE_FIELDS)
         items = find(page, "continuationItems")
         if not items:
             raise ValueError("Could not read the next video page")
+
+
+def playlist_videos(channel_id, limit):
+    if not re.fullmatch(r"UC[\w-]{22}", channel_id):
+        raise ValueError("Invalid YouTube channel ID")
+    playlist = "UULF" + channel_id[2:]
+    html = fetch("/playlist?list=" + playlist + "&hl=en&gl=US")
+    data = embedded(html, r"var ytInitialData\s*=")
+    header = data.get("header", {}).get("playlistHeaderRenderer", {})
+    if header.get("playlistId") != playlist:
+        raise ValueError("Unexpected playlist")
+    section = find(data["contents"], "itemSectionRenderer") or {}
+    rows = {}
+    for item in section.get("contents", []):
+        card = item.get("lockupViewModel", {})
+        if card.get("contentType") != "LOCKUP_CONTENT_TYPE_VIDEO":
+            continue
+        vid = card["contentId"]
+        title = card["metadata"]["lockupMetadataViewModel"]["title"]["content"].strip()
+        images = card["contentImage"]["thumbnailViewModel"]["image"]["sources"]
+        image = max(images, key=lambda img: img.get("width", 0))["url"]
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", vid) or not title or not image.startswith("https://"):
+            raise ValueError("Incomplete playlist entry")
+        rows[vid] = {"video_id": vid, "title": title, "thumbnail_url": image,
+                     "video_url": SITE + "/watch?v=" + vid}
+        if len(rows) == limit:
+            break
+    if len(rows) < limit:
+        total = count(header["numVideosText"]["runs"][0]["text"])
+        if not rows or len(rows) < total:
+            raise ValueError("Incomplete playlist")
+    return list(rows.values())
+
+
+def exact_views(video_id, context):
+    data = fetch(VIEW_COUNT, {"context": context, "videoId": video_id})
+    entity = find(data, "viewCountEntity") or {}
+    value = entity.get("viewCountNumber")
+    if value is None:
+        text = entity.get("unlabeledViewCountValue", {}).get("simpleText", "")
+        if re.fullmatch(r"[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+", text):
+            value = text.replace(",", "")
+    if not re.fullmatch(r"[0-9]+", str(value)):
+        raise ValueError("Missing exact views")
+    return int(value)
 
 
 def video_record(video_id, player):
@@ -194,8 +242,8 @@ def channel_info(path, meta, context, token):
     }
 
 
-def collect_channel(path, limit, pool, window, watch_only=False):
-    html = pool.submit(fetch, path + "/videos?hl=en&gl=US").result()
+def discover(path, limit):
+    html = fetch(path + "/videos?hl=en&gl=US")
     try:
         data = embedded(html, r"var ytInitialData\s*=")
         context = embedded(html, r'"INNERTUBE_CONTEXT":')
@@ -209,21 +257,42 @@ def collect_channel(path, limit, pool, window, watch_only=False):
         raise ValueError("Channel has no public Videos tab")
     items = selected["content"]["richGridRenderer"]["contents"]
     del html, data
-    # Bound queued work so even the last channel gets a turn on the shared pool.
-    info = pool.submit(channel_info, path, meta, context, token)
+    channel = channel_info(path, meta, context, token)
+    if PAGE_SIZE < limit <= 100:
+        try:
+            rows = playlist_videos(channel["channel_id"], limit)
+            return channel, context, rows, "playlist"
+        except (KeyError, ValueError, TypeError, IndexError):
+            pass
+    rows = [{"video_id": vid} for vid in latest_ids(items, context, limit)]
+    if not rows:
+        raise ValueError("No public video entries found")
+    return channel, context, rows, "videos"
+
+
+def enrich(row, context, watch_only=False):
+    vid = row["video_id"]
+    if "title" in row and not watch_only:
+        try:
+            return {**row, "views": exact_views(vid, context)}
+        except ValueError:
+            # A rounded listing value is never a substitute for a reading.
+            watch_only = True
+    return video_info(vid, context, watch_only)
+
+
+def collect_channel(path, limit, pool, window, watch_only=False):
+    channel, context, rows, source = pool.submit(discover, path, limit).result()
+    print(f"{path} | {source} | {len(rows)} discovered", flush=True)
     pending = deque()
     videos = []
     try:
-        for vid in latest_ids(items, context, limit, pool):
+        for row in rows:
             if len(pending) >= window:
                 videos.append(pending.popleft().result())
-            pending.append(pool.submit(video_info, vid, context, watch_only))
-        channel = info.result()
-        if not pending:
-            raise ValueError("No public video entries found")
+            pending.append(pool.submit(enrich, row, context, watch_only))
         videos.extend(job.result() for job in pending)
     finally:
-        info.cancel()
         for job in pending:
             job.cancel()
     return {"collected_at": datetime.now(timezone.utc).isoformat(),
