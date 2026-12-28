@@ -54,6 +54,7 @@ def _key(words):
 
 
 _EXCESS = re.compile(r"([^\W\d_])\1{2,}")
+_SEQUEL_POSSESSIVE = re.compile(r"\b(\d+|[ivx]{1,5})['’]s\b", re.I)
 
 
 class SteamMatcher:
@@ -108,6 +109,10 @@ class SteamMatcher:
         literal = self._literal.get(normalized)
         if literal and literal not in self._ambiguous and " " in literal:
             return [self._names[literal]]
+        # Keep "3's" as sequel 3. Leave internal apostrophes such as
+        # Garry's Mod to the same normalization as the catalog title.
+        if _SEQUEL_POSSESSIVE.search(title or ""):
+            normalized = _normalize(_SEQUEL_POSSESSIVE.sub(r"\1", title))
         text = _METADATA.sub(" | ", normalized)
         rejected = set()
         names = self._mentions(text, rejected)
