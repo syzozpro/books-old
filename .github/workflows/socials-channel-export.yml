@@ -36,12 +36,20 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install --quiet requests==2.33.1 cryptography==46.0.7
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.collection_run }}
-          pattern: socials-pass-*-slot-*
-          path: passes
+      - name: Fetch every page of collection passes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.collection_run }}
+        shell: bash
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name | test("^socials-pass-[0-9]+-slot-[0-9]+$")) | [.id,.name] | @tsv' > artifacts.tsv
+          xargs -r -P 8 -n 2 bash -ec '
+            mkdir -p "passes/$2"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$1/zip" > "$1.zip"
+            slot=${2##*-}
+            unzip -qj "$1.zip" "results-$slot.enc" "summary-$slot.json" -d "passes/$2"
+          ' fetch < artifacts.tsv
       - name: Package default channel metadata only
         env:
           SOURCE_RUN: ${{ inputs.collection_run }}
