@@ -28,12 +28,17 @@ PAGE_SIZE = 30
 VIDEO_DETAILS = ("/youtubei/v1/player?prettyPrint=false&fields=videoDetails(videoId,title,viewCount,thumbnail),"
                  "microformat/playerMicroformatRenderer/publishDate")
 VIDEO_WITH_DESCRIPTION = VIDEO_DETAILS.replace("viewCount,thumbnail", "viewCount,thumbnail,shortDescription")
+DESCRIPTION_ROWS = (
+    "engagementPanels/engagementPanelSectionListRenderer/content/structuredDescriptionContentRenderer/"
+    "items/itemSectionRenderer/contents/linearLayoutViewModel/items/listViewModel/listItems/listItemViewModel"
+)
 VIDEO_METADATA = (
     "/youtubei/v1/next?prettyPrint=false&fields=currentVideoEndpoint/watchEndpoint/videoId,"
     "contents/twoColumnWatchNextResults/results/results/contents("
     "videoPrimaryInfoRenderer(title,viewCount/videoViewCountRenderer/originalViewCount,dateText),"
     "videoSecondaryInfoRenderer/attributedDescription(content,commandRuns("
-    "startIndex,length,onTap/innertubeCommand/urlEndpoint/url)))"
+    "startIndex,length,onTap/innertubeCommand/urlEndpoint/url))),"
+    f"{DESCRIPTION_ROWS}(title/content,trailingLabel/content)"
 )
 METADATA_QUERY = "/youtubei/v1/updated_metadata?prettyPrint=false&fields="
 VIEW_FIELDS = ("frameworkUpdates/entityBatchUpdate/mutations/payload/"
@@ -246,11 +251,14 @@ def release_fields(value):
 
 
 def exact_views(data):
-    entity = find(data, "viewCountEntity") or {}
+    entity = find(data, "viewCountEntity")
+    if not isinstance(entity, dict):
+        raise ValueError("Missing view count entity")
     value = entity.get("viewCountNumber")
     if value is None:
-        text = entity.get("unlabeledViewCountValue", {}).get("simpleText", "")
-        if re.fullmatch(r"[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+", text):
+        label = entity.get("unlabeledViewCountValue")
+        text = label.get("simpleText") if isinstance(label, dict) else None
+        if isinstance(text, str) and re.fullmatch(r"[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+", text):
             value = text.replace(",", "")
     if not re.fullmatch(r"[0-9]+", str(value)):
         raise ValueError("Missing exact views")
@@ -267,10 +275,14 @@ def video_views(video_id, context):
         # Only a successful response with no exact count reaches this path.
         # Neither request includes titles, descriptions or thumbnail data.
         extra = fetch(VIDEO_COUNTER, payload)
-        current = extra.get("currentVideoEndpoint", {}).get("watchEndpoint", {}).get("videoId")
+        endpoint = extra.get("currentVideoEndpoint") if isinstance(extra, dict) else None
+        watch = endpoint.get("watchEndpoint") if isinstance(endpoint, dict) else None
+        if not isinstance(watch, dict) or watch.get("videoId") != video_id:
+            raise ValueError("Missing or mismatched video identity") from None
         primary = find(extra.get("contents"), "videoPrimaryInfoRenderer")
-        count = (find(primary, "videoViewCountRenderer") or {}).get("originalViewCount")
-        if current != video_id or not re.fullmatch(r"[0-9]+", str(count)):
+        counter = find(primary, "videoViewCountRenderer")
+        count = counter.get("originalViewCount") if isinstance(counter, dict) else None
+        if not re.fullmatch(r"[0-9]+", str(count)):
             raise ValueError("No confirmed counter for requested video") from None
         return int(count)
 
@@ -341,6 +353,32 @@ def description_links(contents):
     return "\n".join(chunks + extra)
 
 
+def description_details(data):
+    """YouTube's labeled Game and Date rows, separate from creator text and recommendations."""
+    rows = [data]
+    for key in DESCRIPTION_ROWS.split("/"):
+        children = []
+        for obj in rows:
+            if isinstance(obj, dict):
+                child = obj.get(key)
+                if isinstance(child, list):
+                    children.extend(child)
+                elif isinstance(child, dict):
+                    children.append(child)
+        rows = children
+    values = {"Game": set(), "Date": set()}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        label, value = row.get("title"), row.get("trailingLabel")
+        if not isinstance(label, dict) or not isinstance(value, dict):
+            continue
+        name, text = label.get("content"), value.get("content")
+        if isinstance(name, str) and name in values and isinstance(text, str) and text.strip():
+            values[name].add(text.strip())
+    return {key: next(iter(items)) for key, items in values.items() if len(items) == 1}
+
+
 def new_video_metadata(row, context, matcher):
     """Read public metadata only. Transport errors go directly to the job scheduler."""
     vid = row["video_id"]
@@ -355,7 +393,12 @@ def new_video_metadata(row, context, matcher):
     counter = find(primary, "videoViewCountRenderer") or {}
     views = str(counter.get("originalViewCount", ""))
     description = description_links(contents)
+    details = description_details(data)
     dates = release_fields(primary.get("dateText"))
+    # During a premiere the main label can be relative or "in progress".
+    if not dates["release_date"] or dates.get("release_date_estimated"):
+        if exact := release_date(details.get("Date")):
+            dates = {"release_date": exact}
     if not title or not re.fullmatch(r"[0-9]+", views):
         # A valid metadata response can lack an exact counter. Never substitute
         # a rounded listing value or issue this fallback on HTTP errors.
@@ -370,11 +413,12 @@ def new_video_metadata(row, context, matcher):
                  "video_url": f"{SITE}/watch?v={vid}"}
     if row.get("thumbnail_url"):
         video["thumbnail_url"] = row["thumbnail_url"]
-    video["steam_appids"] = matcher.match(video["title"], description)
+    video["steam_appids"] = matcher.match(video["title"], description, game=details.get("Game"))
     return video
 
 
 def watch_record(video_id, html, *, matcher=None, description=""):
+    game = None
     try:
         player = embedded(html, r"\bytInitialPlayerResponse\s*=")
         # A partial player response can carry the full Steam URL without a counter.
@@ -382,7 +426,7 @@ def watch_record(video_id, html, *, matcher=None, description=""):
         video = video_record(video_id, player)
     except ValueError:
         video = None
-    if video is None or not video["release_date"] or (matcher is not None and not description):
+    if video is None or not video["release_date"] or matcher is not None:
         try:
             data = initial_data(html)
         except ValueError:
@@ -404,10 +448,11 @@ def watch_record(video_id, html, *, matcher=None, description=""):
                      "video_url": f"{SITE}/watch?v={video_id}"}
         if current in (None, video_id) and not video.get("release_date"):
             video.update(release_fields(primary.get("dateText")))
-        if current == video_id and matcher is not None and not description:
-            description = description_links(contents)
+        if current == video_id and matcher is not None:
+            game = description_details(data).get("Game")
+            description = description or description_links(contents)
     if matcher is not None:
-        video["steam_appids"] = matcher.match(video["title"], description)
+        video["steam_appids"] = matcher.match(video["title"], description, game=game)
     return video
 
 

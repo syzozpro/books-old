@@ -39,7 +39,49 @@ def metadata(vid, title, description):
         "videoSecondaryInfoRenderer": {"attributedDescription": {"content": description}}}}
 
 
+def panels(*pairs):
+    rows = [{"listItemViewModel": {"title": {"content": label}, "trailingLabel": {"content": value}}}
+            for label, value in pairs]
+    layout = {"linearLayoutViewModel": {"items": [{}, {"listViewModel": {"listItems": rows}}]}}
+    details = {"items": [{}, {"itemSectionRenderer": {"contents": [layout]}}]}
+    return [{}, {"engagementPanelSectionListRenderer": {
+        "content": {"structuredDescriptionContentRenderer": details}}}]
+
+
 class SteamCollectionTest(unittest.TestCase):
+    def test_game_and_premiere_date_in_one_request(self):
+        item = metadata(NEW, "Marble Forest", "Steam App ID: 41111")
+        item["contents"]["videoPrimaryInfoRenderer"]["dateText"] = {
+            "simpleText": "Premiere in progress. Started 29 minutes ago"}
+        item["engagementPanels"] = panels(("Date", "Dec 27, 2026"), ("Music", "Marble Forest"),
+                                          ("Game", "Clockwork Garden"), ("Game", "Clockwork Garden"))
+        with patch.object(yt, "fetch", return_value=item) as fetch:
+            video = yt.enrich({"video_id": NEW}, {}, matcher=self.matcher)
+        fetch.assert_called_once_with(yt.VIDEO_METADATA, {"context": {}, "videoId": NEW})
+        self.assertIn("listItemViewModel(title/content,trailingLabel/content)", yt.VIDEO_METADATA)
+        self.assertEqual(video["release_date"], "2026-12-27")
+        self.assertNotIn("release_date_estimated", video)
+        self.assertEqual(video["steam_appids"], [52222])
+        self.assertNotIn("Clockwork Garden", json.dumps(video))
+
+    def test_invalid_or_conflicting_game_rows_fall_back(self):
+        item = metadata(NEW, "Marble Forest", "Steam App ID: 41111")
+        item["recommendations"] = panels(("Game", "Clockwork Garden"))
+        for panel in (None, [None], panels(("Music", "Clockwork Garden")), panels(("Game", None)),
+                      panels(("Game", "Clockwork Garden"), ("Game", "Marble Forest")),
+                      panels(("Game", "Clockwork Garden II"))):
+            item["engagementPanels"] = panel
+            with patch.object(yt, "fetch", return_value=item):
+                result = yt.enrich({"video_id": NEW}, {}, matcher=self.matcher)
+            self.assertEqual(result["steam_appids"], [41111])
+            self.assertEqual(result["release_date"], "2026-12-24")
+
+    def test_null_counter_labels_use_verified_fallback(self):
+        for label in (None, [], {"simpleText": None}):
+            data = {"viewCountEntity": {"unlabeledViewCountValue": label}}
+            with patch.object(yt, "fetch", side_effect=[data, metadata(KNOWN, "", "")]):
+                self.assertEqual(yt.video_views(KNOWN, {}), 17)
+
     def test_known_counter_only_fallback_verifies_zero_and_identity(self):
         for raw, expected in (("0", 0), (0, 0), ("1245", 1245), ("1.2K", None), (None, None)):
             second = metadata(KNOWN, "unused", "")

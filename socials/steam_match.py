@@ -99,8 +99,25 @@ class SteamMatcher:
         self._common = set(getattr(games, "common_terms", ()))
         self._common.update(w for w, count in frequency.items() if count > 5 and w in self._names)
 
-    def match(self, title, description=""):
-        """Explicit Steam IDs take priority over a name anywhere in the title."""
+    def _tagged_game(self, game):
+        # YouTube labels identify a whole game. Never reduce a console-exclusive
+        # sequel to its Steam predecessor or pick one of two same-name games.
+        key = _key(_WORDS.findall(_normalize(game)))
+        if not key or key in self._ambiguous:
+            return None
+        if key in self._names:
+            return self._names[key]
+        # The PC edition on Steam includes INTERGRADE in its store title.
+        if key == "final fantasy vii remake":
+            edition = "final fantasy vii remake intergrade"
+            if edition not in self._ambiguous and self._names.get(edition) == 1462040:
+                return 1462040
+        return None
+
+    def match(self, title, description="", *, game=None):
+        """Try YouTube's Game label, then Steam links, title and description evidence."""
+        if isinstance(game, str) and (tagged := self._tagged_game(game)):
+            return [tagged]
         linked = dict.fromkeys(appid for m in _APP.finditer(description or "")
                                if (appid := int(m[1])) in self._ids)
         if linked:

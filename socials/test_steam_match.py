@@ -21,6 +21,18 @@ class SteamMatchTest(unittest.TestCase):
             390: "NBA 2K26",
         }).match
 
+    def test_game_tag_requires_unique_whole_name_before_links(self):
+        link = "Steam App ID: 10"
+        for game, expected in (("Hades II", 20), ("control", 70), ("猫の冒険", 170),
+                               ("The Last Stand", 10), ("Portal 3", 10), ("", 10)):
+            self.assertEqual(self.match("Stardew Valley", link, game=game), [expected])
+        match = SteamMatcher({1462040: "FINAL FANTASY VII REMAKE INTERGRADE",
+                              2909400: "FINAL FANTASY VII REBIRTH", 10: "Arsenal"}).match
+        self.assertEqual(match("ARSENAL BOSS", link, game="Final Fantasy VII Remake"), [1462040])
+        self.assertEqual(match("", game="Final Fantasy VII Rebirth"), [2909400])
+        self.assertEqual(match("", game="Final Fantasy VII"), [])
+        self.assertEqual(self.match("", game="Final Fantasy VII Remake"), [])
+
     def test_description_ids_override_title_in_order(self):
         description = ("https://store.steampowered.com/app/20/Hades_II/?l=english\n"
                        "Steam App ID: 10\nSteamAppID=20\nstore.steampowered.com/app/60\n"
