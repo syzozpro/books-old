@@ -49,6 +49,31 @@ def panels(*pairs):
 
 
 class SteamCollectionTest(unittest.TestCase):
+    def test_duplicate_game_names_use_year_from_matching_card_only(self):
+        from socials.sync_plan import SteamGames, add_game
+        games = SteamGames()
+        add_game(games, 1883400, "The Exodus", 2022)
+        add_game(games, 3230960, "EXODUS", 2027)
+        add_game(games, 2293540, "Exodus", 2024)
+        item = metadata(NEW, "I Played The EXODUS Demo", "")
+        item["engagementPanels"] = panels(("Game", "Exodus"))
+        contents = yt.description_nodes(item, yt.CARD_ROWS.split("/cardViewModel")[0])[0]
+        def card(name, year):
+            rows = [{"metadataParts": [{"text": {"content": value}}]} for value in (name, year)]
+            node = {"metadataRows": rows}
+            for part in reversed(yt.CARD_ROWS.split("/contents/")[1].split("/")):
+                node = {part: node}
+            return node
+        contents.update(card("Different game", "2027"))
+        self.assertNotIn("GameYear", yt.description_details(item))
+        contents.update(card("Exodus", "2027"))
+        with patch.object(yt, "fetch", return_value=item) as fetch:
+            result = yt.enrich({"video_id": NEW}, {}, matcher=SteamMatcher(games))
+        self.assertEqual(result["steam_appids"], [3230960])
+        self.assertEqual(fetch.call_count, 1)
+        add_game(games, 100, "Exodus", 2027)
+        self.assertEqual(SteamMatcher(games).match("The Exodus Demo", game="Exodus", game_year=2027), [])
+
     def test_game_and_premiere_date_in_one_request(self):
         item = metadata(NEW, "Marble Forest", "Steam App ID: 41111")
         item["contents"]["videoPrimaryInfoRenderer"]["dateText"] = {

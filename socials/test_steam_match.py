@@ -22,9 +22,12 @@ class SteamMatchTest(unittest.TestCase):
         }).match
 
     def test_game_tag_requires_unique_whole_name_before_links(self):
+        exact = SteamMatcher({1: "Dust: Fall", 2: "Dust Fall", 3: "Another Game"})
+        self.assertEqual(exact.match("Another Game", "Steam App ID: 3", game="DUST: FALL"), [1])
+        self.assertEqual(exact.match("Another Game", game="Unknown Card"), [3])
         link = "Steam App ID: 10"
         for game, expected in (("Hades II", 20), ("control", 70), ("猫の冒険", 170),
-                               ("The Last Stand", 10), ("Portal 3", 10), ("", 10)):
+                               ("The Last Stand", 100), ("The Last - Stand", 10), ("Portal 3", 10), ("", 10)):
             self.assertEqual(self.match("Stardew Valley", link, game=game), [expected])
         match = SteamMatcher({1462040: "FINAL FANTASY VII REMAKE INTERGRADE",
                               2909400: "FINAL FANTASY VII REBIRTH", 10: "Arsenal"}).match

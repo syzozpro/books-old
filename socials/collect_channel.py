@@ -32,13 +32,17 @@ DESCRIPTION_ROWS = (
     "engagementPanels/engagementPanelSectionListRenderer/content/structuredDescriptionContentRenderer/"
     "items/itemSectionRenderer/contents/linearLayoutViewModel/items/listViewModel/listItems/listItemViewModel"
 )
+CARD_ROWS = (DESCRIPTION_ROWS.split("/linearLayoutViewModel/")[0] +
+             "/cardViewModel/bodyContent/heroCardBodyViewModel/bodyContent/"
+             "linearLayoutViewModel/items/contentMetadataViewModel")
 VIDEO_METADATA = (
     "/youtubei/v1/next?prettyPrint=false&fields=currentVideoEndpoint/watchEndpoint/videoId,"
     "contents/twoColumnWatchNextResults/results/results/contents("
     "videoPrimaryInfoRenderer(title,viewCount/videoViewCountRenderer/originalViewCount,dateText),"
     "videoSecondaryInfoRenderer/attributedDescription(content,commandRuns("
     "startIndex,length,onTap/innertubeCommand/urlEndpoint/url))),"
-    f"{DESCRIPTION_ROWS}(title/content,trailingLabel/content)"
+    f"{DESCRIPTION_ROWS}(title/content,trailingLabel/content),"
+    f"{CARD_ROWS}/metadataRows/metadataParts/text/content"
 )
 METADATA_QUERY = "/youtubei/v1/updated_metadata?prettyPrint=false&fields="
 VIEW_FIELDS = ("frameworkUpdates/entityBatchUpdate/mutations/payload/"
@@ -353,10 +357,9 @@ def description_links(contents):
     return "\n".join(chunks + extra)
 
 
-def description_details(data):
-    """YouTube's labeled Game and Date rows, separate from creator text and recommendations."""
+def description_nodes(data, path):
     rows = [data]
-    for key in DESCRIPTION_ROWS.split("/"):
+    for key in path.split("/"):
         children = []
         for obj in rows:
             if isinstance(obj, dict):
@@ -366,8 +369,13 @@ def description_details(data):
                 elif isinstance(child, dict):
                     children.append(child)
         rows = children
+    return rows
+
+
+def description_details(data):
+    """Only use a year on the same card as YouTube's labeled Game."""
     values = {"Game": set(), "Date": set()}
-    for row in rows:
+    for row in description_nodes(data, DESCRIPTION_ROWS):
         if not isinstance(row, dict):
             continue
         label, value = row.get("title"), row.get("trailingLabel")
@@ -376,7 +384,18 @@ def description_details(data):
         name, text = label.get("content"), value.get("content")
         if isinstance(name, str) and name in values and isinstance(text, str) and text.strip():
             values[name].add(text.strip())
-    return {key: next(iter(items)) for key, items in values.items() if len(items) == 1}
+    result = {key: next(iter(items)) for key, items in values.items() if len(items) == 1}
+    if "Game" in result:
+        years = set()
+        for card in description_nodes(data, CARD_ROWS):
+            parts = description_nodes(card, "metadataRows/metadataParts/text")
+            text = [part.get("content") for part in parts if isinstance(part, dict)]
+            if (len(text) == 2 and text[0] == result["Game"] and isinstance(text[1], str)
+                    and re.fullmatch(r"(?:19|20)[0-9]{2}", text[1])):
+                years.add(int(text[1]))
+        if len(years) == 1:
+            result["GameYear"] = years.pop()
+    return result
 
 
 def new_video_metadata(row, context, matcher):
@@ -413,12 +432,13 @@ def new_video_metadata(row, context, matcher):
                  "video_url": f"{SITE}/watch?v={vid}"}
     if row.get("thumbnail_url"):
         video["thumbnail_url"] = row["thumbnail_url"]
-    video["steam_appids"] = matcher.match(video["title"], description, game=details.get("Game"))
+    video["steam_appids"] = matcher.match(video["title"], description, game=details.get("Game"),
+                                          game_year=details.get("GameYear"))
     return video
 
 
 def watch_record(video_id, html, *, matcher=None, description=""):
-    game = None
+    details = {}
     try:
         player = embedded(html, r"\bytInitialPlayerResponse\s*=")
         # A partial player response can carry the full Steam URL without a counter.
@@ -449,10 +469,11 @@ def watch_record(video_id, html, *, matcher=None, description=""):
         if current in (None, video_id) and not video.get("release_date"):
             video.update(release_fields(primary.get("dateText")))
         if current == video_id and matcher is not None:
-            game = description_details(data).get("Game")
+            details = description_details(data)
             description = description or description_links(contents)
     if matcher is not None:
-        video["steam_appids"] = matcher.match(video["title"], description, game=game)
+        video["steam_appids"] = matcher.match(video["title"], description, game=details.get("Game"),
+                                              game_year=details.get("GameYear"))
     return video
 
 

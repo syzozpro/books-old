@@ -18,6 +18,7 @@ class SteamGames(dict):
     def __init__(self):
         super().__init__()
         self.profiles = {}
+        self.years = {}
         self.common_terms = frozenset()
 
 
@@ -47,11 +48,15 @@ def checked_profiles(pairs, catalog):
     return profiles
 
 
-def add_game(games, appid, title):
+def add_game(games, appid, title, year=None):
     if (type(appid) is not int or not 1 <= appid <= 4294967295 or appid in games or
             not isinstance(title, str) or not title.strip()):
         raise ValueError("Invalid or duplicate Steam game")
     games[appid] = title
+    if year is not None:
+        if type(year) is not int or not 1900 <= year <= 2099:
+            raise ValueError("Invalid Steam release year")
+        games.years[appid] = year
 
 
 def snapshot(stream, *, descriptions=None):
@@ -68,8 +73,8 @@ def snapshot(stream, *, descriptions=None):
             if number != 2:
                 raise ValueError("Common Steam terms must immediately follow the schema")
             steam.common_terms = checked_common_terms(row["common_terms"])
-        elif set(row) - {"description"} == {"id", "name"}:
-            add_game(steam, row["id"], row["name"])
+        elif set(row) - {"description", "year"} == {"id", "name"}:
+            add_game(steam, row["id"], row["name"], row.get("year"))
             description = row.get("description", "")
             if not isinstance(description, str):
                 raise ValueError("Invalid Steam description")
@@ -149,7 +154,7 @@ def _worker_data(plan):
     if "common_terms" in plan:
         games.common_terms = checked_common_terms(plan["common_terms"])
     for pair in plan["games"]:
-        if not isinstance(pair, list) or len(pair) != 2:
+        if not isinstance(pair, list) or len(pair) not in (2, 3):
             raise ValueError("Invalid Steam title record")
         add_game(games, *pair)
     if "profiles" in plan:
@@ -177,8 +182,15 @@ def prepare(source, tag, key, run_id, target):
         descriptions = {}
         with gzip.open(path, "rt", encoding="utf8") as stream:
             inventory, games, expired, report = snapshot(stream, descriptions=descriptions)
-        # Pairs preserve integer AppIDs and retain duplicate game titles.
-        plan = dict(schema="socials-plan-v2", games=list(games.items()), inventory=inventory, expired=expired)
+        # Workers only need years to break ties between identical normalized names.
+        from collections import Counter
+        from socials.steam_match import title_key
+        keys = {appid: title_key(name) for appid, name in games.items()}
+        counts = Counter(keys.values())
+        rows = [(i, name, games.years[i]) if i in games.years and counts[keys[i]] > 1
+                else (i, name) for i, name in games.items()]
+        del keys, counts
+        plan = dict(schema="socials-plan-v2", games=rows, inventory=inventory, expired=expired)
         if games.common_terms:
             plan["common_terms"] = sorted(games.common_terms)
         if descriptions:

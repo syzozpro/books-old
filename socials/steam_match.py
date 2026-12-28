@@ -46,6 +46,10 @@ def _normalize(text):
     return unicodedata.normalize("NFKC", text.translate(_MARKS)).casefold()
 
 
+def title_key(name):
+    return _key(_WORDS.findall(_normalize(name)))
+
+
 def _key(words):
     # An explicit sequel number is part of the identity, regardless of notation.
     if len(words) > 1 and words[-1] in _ROMAN:
@@ -64,9 +68,11 @@ class SteamMatcher:
             (row["appid"], row["name"]) for row in games)
         self._ids = set()
         self._names = {}
+        self._titles = {}
         self._literal = {}
         self._ambiguous = {}
         self._descriptions = None
+        self._years = getattr(games, "years", {})
         if getattr(games, "profiles", None):
             from socials.description_match import DescriptionMatcher
             self._descriptions = DescriptionMatcher(games.profiles)
@@ -76,6 +82,7 @@ class SteamMatcher:
             if type(appid) is not int or not 1 <= appid < 2**32 or not isinstance(name, str):
                 raise ValueError("Invalid Steam game")
             self._ids.add(appid)
+            self._titles[appid] = name
             normalized = _normalize(name)
             if "|" in normalized or _METADATA.search(normalized) or _SEQUEL_POSSESSIVE.search(name):
                 self._literal[normalized] = _key(_WORDS.findall(normalized))
@@ -99,11 +106,23 @@ class SteamMatcher:
         self._common = set(getattr(games, "common_terms", ()))
         self._common.update(w for w, count in frequency.items() if count > 5 and w in self._names)
 
-    def _tagged_game(self, game):
+    def _tagged_game(self, game, year):
         # YouTube labels identify a whole game. Never reduce a console-exclusive
         # sequel to its Steam predecessor or pick one of two same-name games.
-        key = _key(_WORDS.findall(_normalize(game)))
-        if not key or key in self._ambiguous:
+        key = title_key(game)
+        if not key:
+            return None
+        if key in self._ambiguous:
+            candidates = self._ambiguous[key]
+            # Keep punctuation intact for exact names before trying looser aliases.
+            label = _normalize(game).strip()
+            exact = [i for i in candidates if _normalize(self._titles[i]).strip() == label]
+            if len(exact) == 1:
+                return exact[0]
+            if type(year) is int:
+                dated = [i for i in exact or candidates if self._years.get(i) == year]
+                if len(dated) == 1:
+                    return dated[0]
             return None
         if key in self._names:
             return self._names[key]
@@ -114,14 +133,20 @@ class SteamMatcher:
                 return 1462040
         return None
 
-    def match(self, title, description="", *, game=None):
+    def match(self, title, description="", *, game=None, game_year=None):
         """Try YouTube's Game label, then Steam links, title and description evidence."""
-        if isinstance(game, str) and (tagged := self._tagged_game(game)):
+        if isinstance(game, str) and (tagged := self._tagged_game(game, game_year)):
             return [tagged]
         linked = dict.fromkeys(appid for m in _APP.finditer(description or "")
                                if (appid := int(m[1])) in self._ids)
         if linked:
             return list(linked)
+        if isinstance(game, str) and (candidates := self._ambiguous.get(title_key(game))):
+            # Only accept corroboration for a tied card, never a different title
+            # formed by adding a leading article ("The Exodus" vs "Exodus").
+            if self._descriptions and description:
+                return self._descriptions.match(title or "", description, candidates)
+            return []
         normalized = _normalize(title or "").strip()
         literal = self._literal.get(normalized)
         if literal and literal not in self._ambiguous and " " in literal:

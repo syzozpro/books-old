@@ -35,6 +35,15 @@ class SyncPlanTests(unittest.TestCase):
         totals = prepare(root / "data.enc", tag, key, "99", root / "channels.enc")
         return totals, root / "channels.enc", key
 
+    def test_card_years_only_sent_to_workers_for_duplicate_names(self):
+        self.rows[1]["year"] = 2024
+        self.rows.insert(2, {"id": 433, "name": "GAME", "year": 2027})
+        self.rows.insert(3, {"id": 434, "name": "Different", "year": 2019})
+        self.rows[-1]["steam"] = 3
+        _, path, key = self.create_plan()
+        _, games, _ = read_worker_plan(path, key, "99")
+        self.assertEqual(games.years, {432: 2024, 433: 2027})
+
     def test_roundtrip(self):
         totals, path, key = self.create_plan()
         self.assertEqual(totals, dict(steam=1, channels=2, video_urls=1, duplicate_channels=1, duplicate_urls=1))
