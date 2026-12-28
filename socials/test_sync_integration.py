@@ -15,7 +15,6 @@ from catalog_pipeline.artifact_crypto import transform
 from socials import collect_channel as yt, full_test, sync_plan, verify_sync
 from socials.steam_match import SteamMatcher
 from socials.test_incremental import NEW, KNOWN, OLDER, card
-from socials.test_steam_collection import player
 
 
 EXACT, ESTIMATED, INCOMPLETE = "new00000002", "new00000003", "new00000004"
@@ -88,11 +87,9 @@ class SyncIntegrationTest(unittest.TestCase):
                 response.status_code, body = 404, ""
             elif path == yt.VIDEO_METADATA:
                 body = json.dumps(metadata(payload["videoId"]))
-            elif path.startswith(("/watch?v=" + NEW, "/watch?v=" + INCOMPLETE)):
-                vid = NEW if path.startswith("/watch?v=" + NEW) else INCOMPLETE
-                data = player(vid, "Unrelated updated title", "")
-                data["videoDetails"]["viewCount"] = "222"
-                body = "ytInitialPlayerResponse = " + json.dumps(data)
+            elif path == yt.VIDEO_DATE:
+                body = json.dumps(dict(actions=[dict(updateDateTextAction=dict(
+                    dateText=dict(simpleText="Premiered Dec 24, 2026")))]))
             elif path == yt.VIDEO_VIEWS:
                 if os.environ["ROUND"] == "0":
                     response.status_code, body = 429, ""
@@ -122,9 +119,9 @@ class SyncIntegrationTest(unittest.TestCase):
         self.assertTrue(yt.VIDEO_METADATA.startswith("/youtubei/v1/next?"))
         self.assertEqual([(path, vid) for path, vid in calls if vid],
                          [(yt.VIDEO_METADATA, vid) for vid in (NEW, EXACT, ESTIMATED, INCOMPLETE)]
-                         + [(yt.VIDEO_VIEWS, KNOWN)] * 2)
-        self.assertEqual(sum(path.startswith("/watch?v=" + NEW) for path, _ in calls), 1)
-        self.assertEqual(sum(path.startswith("/watch?v=" + INCOMPLETE) for path, _ in calls), 1)
+                         + [(yt.VIDEO_VIEWS, KNOWN), (yt.VIDEO_DATE, NEW),
+                            (yt.VIDEO_DATE, INCOMPLETE), (yt.VIDEO_VIEWS, KNOWN)])
+        self.assertFalse(any(path.startswith("/watch") for path, _ in calls))
         self.assertNotIn(OLDER, str(calls))
 
         # Only an earlier attempt's unused trailing retry may be ignored.

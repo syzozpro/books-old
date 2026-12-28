@@ -16,7 +16,7 @@ from urllib3.util.retry import Retry
 from catalog_pipeline.artifact_crypto import transform
 from socials.collect_channel import (
     CHANNELS_PER_JOB, JOB_COUNT, MAX_REQUESTS, NoRegularVideos, channel_path, discover, enrich, local,
-    video_info, video_views,
+    video_date, video_info, video_views,
 )
 from socials.inventory import split_videos
 
@@ -161,19 +161,21 @@ class Sample:
                 if previous is None:
                     self.errors.setdefault(vid, "deferred_" + self.blocked)
                 continue
-            if previous is None and self.context is None and (vid in self.known or self.matcher is not None):
+            if self.context is None and (vid in self.known or self.matcher is not None):
                 if context_error is None:
                     try:
                         self.context = discover(self.path, 100, counts_only=True)[1]
                     except Exception as exc:
                         context_error = self.failure(exc)
                 if context_error:
-                    self.errors[vid] = context_error
+                    if previous is None:
+                        self.errors[vid] = context_error
                     continue
             try:
                 if previous:
                     # A missing date never invalidates or replaces a verified count.
-                    info = video_info(vid, self.context, watch_only=True)
+                    info = (video_date(vid, self.context) if self.matcher is not None
+                            else video_info(vid, self.context, watch_only=True))
                     previous["release_date"] = info["release_date"]
                     if info.get("release_date_estimated"):
                         previous["release_date_estimated"] = True

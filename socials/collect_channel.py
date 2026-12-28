@@ -38,7 +38,8 @@ VIDEO_METADATA = (
 METADATA_QUERY = "/youtubei/v1/updated_metadata?prettyPrint=false&fields="
 VIEW_FIELDS = ("frameworkUpdates/entityBatchUpdate/mutations/payload/"
                "viewCountEntity(viewCountNumber,unlabeledViewCountValue)")
-VIDEO_STATS = METADATA_QUERY + "actions/updateDateTextAction/dateText," + VIEW_FIELDS
+VIDEO_DATE = METADATA_QUERY + "actions/updateDateTextAction/dateText"
+VIDEO_STATS = VIDEO_DATE + "," + VIEW_FIELDS
 VIDEO_VIEWS = METADATA_QUERY + VIEW_FIELDS
 PAGE_FIELDS = (
     "onResponseReceivedActions/appendContinuationItemsAction/continuationItems("
@@ -254,6 +255,12 @@ def exact_views(data):
 def video_views(video_id, context):
     """Read only the exact counter. Leave missing readings for the caller to retry."""
     return exact_views(fetch(VIDEO_VIEWS, {"context": context, "videoId": video_id}))
+
+
+def video_date(video_id, context):
+    """Repair a publication date without fetching the watch page or replacing the reading."""
+    data = fetch(VIDEO_DATE, {"context": context, "videoId": video_id})
+    return release_fields((find(data, "updateDateTextAction") or {}).get("dateText"))
 
 
 def video_stats(video_id, context):

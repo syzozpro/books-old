@@ -168,7 +168,7 @@ class SteamCollectionTest(unittest.TestCase):
         with patch.object(batch, "datetime") as clock, \
              patch.object(batch, "discover", return_value=playlist(NEW)), \
              patch.object(yt, "fetch", return_value=item), \
-             patch.object(batch, "video_info", side_effect=[
+             patch.object(batch, "video_date", side_effect=[
                  requests.Timeout(), {"views": 99, "release_date": "2026-12-24"}]):
             clock.now.return_value = datetime.fromisoformat(first)
             sample.collect()
