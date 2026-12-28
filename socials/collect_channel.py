@@ -10,7 +10,7 @@ import re
 import sys
 from tempfile import NamedTemporaryFile
 import threading
-from time import perf_counter
+from time import perf_counter, sleep
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
@@ -169,7 +169,16 @@ def video_info(video_id, context, watch_only=False):
             return video_record(video_id, player)
         except ValueError:
             pass
-    return watch_record(video_id, fetch("/watch?v=" + video_id + "&hl=en&gl=US"))
+    for attempt in range(3):
+        html = fetch("/watch?v=" + video_id + "&hl=en&gl=US")
+        if "ytInitialData" in html or "ytInitialPlayerResponse" in html:
+            return watch_record(video_id, html)
+        # Retry truncated responses only. A complete interstitial is not a video.
+        if "</html>" in html.lower() or attempt == 2:
+            title = re.search(r"<title[^>]*>([^<]{1,100})</title>", html, re.I)
+            label = title[1].strip() if title else "no title"
+            raise ValueError(f"Watch page {video_id} missing metadata ({len(html)} chars, {label!r})")
+        sleep(1 + attempt)
 
 
 def channel_info(path, meta, context, token):

@@ -44,7 +44,7 @@ jobs:
           if errors or not 1 <= len(paths) <= 10:
               raise SystemExit("Provide between 1 and 10 valid public channel URLs or handles.")
           start = perf_counter()
-          failed = run_batch(paths, limit=100, channels=10, workers=50, watch_only=True)
+          failed = run_batch(paths, limit=100, channels=10, workers=10, watch_only=True)
           elapsed = perf_counter() - start
           print(f"Collection time: {elapsed:.2f}s, failed channels: {failed}")
           seen = set()
