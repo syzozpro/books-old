@@ -15,6 +15,10 @@ class SteamMatchTest(unittest.TestCase):
             180: "Hollow Knight", 190: "Hollow Knight: Silksong",
             200: "Lost in the Forest", 210: "Out of Control", 220: "What Happened",
             230: "The End", 240: "GAME OVER", 250: "Minecraft Dungeons", 260: "Rust",
+            270: "1080p", 280: "Speed Run", 290: "WITHOUT", 300: "Reveal", 310: "Benchmark",
+            320: "The Final Boss", 330: "FinAle", 340: "Controller", 350: "The Return",
+            360: "Coming Soon", 370: "Legendary", 380: "Lucky Block",
+            390: "NBA 2K26",
         }).match
 
     def test_description_ids_override_title_in_order(self):
@@ -47,6 +51,33 @@ class SteamMatchTest(unittest.TestCase):
         self.assertEqual(self.match("Rust: my best run"), [260])
         self.assertEqual(self.match("The Last Stand gameplay"), [])
         self.assertEqual(self.match("The Last Stand", "Steam_App_ID: 101"), [101])
+
+    def test_format_labels_do_not_add_games_or_override_explicit_ids(self):
+        for title in ("1080p | Elden Ring", "Elden Ring - Reveal Trailer [1080p]",
+                      "Elden Ring - Speed Run", "Elden Ring - Benchmark", "Elden Ring: Finale",
+                      "Elden Ring without mods", "Elden Ring: The Final Boss - No Hit"):
+            with self.subTest(title=title):
+                self.assertEqual(self.match(title), [30])
+        self.assertEqual(self.match("Minecraft - Reveal Trailer [1080p]"), [])
+        self.assertEqual(self.match("NBA 2K26 - [4K60] Gameplay"), [390])
+        self.assertEqual(self.match("Elden Ring", "Steam App ID: 270"), [270])
+
+    def test_ratings_and_times_do_not_create_sequels(self):
+        self.assertEqual(self.match("Portal | 2/10"), [40])
+        self.assertEqual(self.match("Hades - 2:30 Speedrun"), [10])
+        self.assertEqual(self.match("Portal 2 - 2/10 review"), [50])
+        self.assertEqual(self.match("Portal 2 - 1080p 60 FPS"), [50])
+
+    def test_weaker_labels_do_not_compete_with_explicit_game_context(self):
+        self.assertEqual(self.match("Elden Ring - Controller"), [30])
+        self.assertEqual(self.match("The Return | Terraria gameplay"), [130])
+        self.assertEqual(self.match("Elden Ring gameplay | Controller"), [30])
+        self.assertEqual(self.match("Terraria vs Elden Ring"), [130, 30])
+        self.assertEqual(self.match("Elden Ring + Terraria"), [30, 130])
+        self.assertEqual(self.match("Terraria - Coming Soon"), [130])
+        self.assertEqual(self.match("Elden Ring - Legendary gameplay"), [30])
+        self.assertEqual(self.match("Minecraft - Lucky Block"), [])
+        self.assertEqual(self.match("Gameplay: Elden Ring"), [30])
 
     def test_no_weak_substrings_or_unlisted_versions(self):
         for title in ("Inside my setup", "I'm losing control", "Take control of your life",

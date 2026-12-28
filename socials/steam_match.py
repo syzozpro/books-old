@@ -14,7 +14,15 @@ _APP = re.compile(
     ([1-9][0-9]{0,9})(?=$|[\s/?#)\]>"']|[.,;:!](?:\s|$))""", re.I | re.X)
 _WORDS = re.compile(r"[^\W_]+")
 _MARKS = str.maketrans("", "", "®™©'’")
-_BREAK = re.compile(r"[-–—|:;,/+!?()\[\]{}【】「」]")
+_BREAK = re.compile(r"[-–—|:;,/+&!?()\[\]{}【】「」]")
+_SUBTITLE = re.compile(r"[:–—]|\s-\s")
+# Preserve a boundary where video metadata appeared. A timestamp or rating
+# after a title must not turn the game into its numbered sequel.
+_METADATA = re.compile(
+    r"\b(?:\d{3,4}[pi](?:\d{2,3})?|\d{2,3}\s*(?:fps|hz)|[48]k(?:\d{2,3})?"
+    r"|\d{1,2}:[0-5]\d(?::[0-5]\d)?|(?:10|\d)(?:\.\d+)?\s*/\s*10"
+    r"|(?:gameplay|reveal|launch|story|cinematic|announcement)\s+trailer"
+    r"|(?:with|without)\s+mods?|speed\s+run)\b")
 _NEXT_VERSION = re.compile(
     r"(?:[0-9]+|ii|iii|iv|v|vi|vii|viii|ix|x|remaster(?:ed)?|remake|redux|"
     r"definitive|deluxe|ultimate|enhanced|anniversary|vr)")
@@ -30,7 +38,8 @@ _LABELS = frozenset(
     "official teaser trailer gameplay review walkthrough playthrough speedrun tutorial guide "
     "episode update highlights ending look reaction reactions clips shorts challenge demo "
     "multiplayer online survival horror simulator battle royale chapter season "
-    "what happened end over beginning early access release time day one".split())
+    "what happened end over beginning early access release time day one "
+    "benchmark finale boss".split())
 _ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7",
           "viii": "8", "ix": "9", "x": "10"}
 
@@ -46,26 +55,41 @@ def _key(words):
     return " ".join(words)
 
 
-def _plausible(title, tokens, words, start, end):
-    """Require stronger boundaries for short names and ordinary single words."""
+def _evidence(title, tokens, words, start, end):
+    """Rank a direct gameplay cue above a distinctive name above a bare label."""
     phrase = words[start:end]
     length = sum(map(len, phrase))
     if length < 4 or all(word in _LABELS or word.isdecimal() for word in phrase):
-        return False
+        return 0
     before = words[start - 1] if start else ""
     after = words[end] if end < len(words) else ""
     left = title[tokens[start - 1].end():tokens[start].start()] if before else ""
     right = title[tokens[end - 1].end():tokens[end].start()] if after else ""
     if _NEXT_VERSION.fullmatch(after) and not _BREAK.search(right) and "#" not in right:
-        return False
-    cue = before in _BEFORE or after in _AFTER or "#" in right
-    isolated = ((not before or _BREAK.search(left) or before in _BEFORE)
-                and (not after or _BREAK.search(right) or after in _AFTER or "#" in right))
-    if len(phrase) == 1:
-        return isolated and (cue or length >= 6 or not before)
+        return 0
+    left_break, right_break = _BREAK.search(left), _BREAK.search(right)
+    cue = ((before in _BEFORE and not left_break) or (after in _AFTER and not right_break)
+           or "#" in right or "+" in left + right or "&" in left + right)
+    isolated = ((not before or left_break or before in _BEFORE)
+                and (not after or right_break or after in _AFTER or "#" in right))
+    if len(phrase) == 1 and (not isolated or (before and length < 6 and not cue)):
+        return 0
+    # In "Game - Chapter" or "Game: Mode" the heading is stronger evidence
+    # than a mode or chapter name, even if the heading isn't in the catalog.
+    if not before and _SUBTITLE.search(right):
+        return 3
+    if _SUBTITLE.search(left):
+        if start == 1 and before not in _LABELS and before not in _BEFORE and not cue:
+            return 0
+        if len(phrase) == 1:
+            return 2 if cue else 1
     # Long phrases such as "lost in the forest" are game names too. In the
     # middle of an ordinary sentence require an adjacent gameplay cue.
-    return isolated or cue
+    if cue:
+        return 3
+    if not isolated:
+        return 0
+    return 2 if sum(w not in _LABELS for w in phrase) >= 2 else 1
 
 
 class SteamMatcher:
@@ -96,7 +120,7 @@ class SteamMatcher:
                                if (appid := int(m[1])) in self._ids)
         if linked:
             return list(linked)
-        title = _normalize(title or "")
+        title = _METADATA.sub(" | ", _normalize(title or ""))
         tokens = list(_WORDS.finditer(title))
         words = [t[0] for t in tokens]
         claimed = set()
@@ -108,12 +132,18 @@ class SteamMatcher:
                 key = _key(words[start:end])
                 if key not in self._names or not claimed.isdisjoint(range(start, end)):
                     continue
+                if size > 1 and "|" in title[tokens[start].start():tokens[end - 1].end()]:
+                    continue
                 # "Portal #2" is an episode of Portal, not Portal 2.
                 if (size > 1 and words[end - 1].isdigit()
                         and "#" in title[tokens[end - 2].end():tokens[end - 1].start()]):
                     continue
                 claimed.update(range(start, end))
                 appid = self._names[key]
-                if appid and _plausible(title, tokens, words, start, end):
-                    hits.append((start, appid))
-        return list(dict.fromkeys(appid for _, appid in sorted(hits)))
+                evidence = _evidence(title, tokens, words, start, end)
+                if appid and evidence:
+                    hits.append((start, appid, evidence))
+        # Keep comparisons and independently cued games in mention order.
+        # A weaker subtitle must not add a second game to a clear match.
+        strongest = max((value for _, _, value in hits), default=0)
+        return list(dict.fromkeys(appid for _, appid, value in sorted(hits) if value == strongest))
