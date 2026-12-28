@@ -1,0 +1,76 @@
+name: Socials YouTube benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      channels:
+        description: "Public YouTube handles or channel links, separated by spaces or commas (up to 10)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: socials-youtube-benchmark
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: socials
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install collector dependencies
+        run: python -m pip install requests==2.33.1
+      - name: Collect and verify up to 100 videos per channel
+        working-directory: socials
+        env:
+          CHANNELS: ${{ inputs.channels }}
+        run: |
+          python -u - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from time import perf_counter
+          from collect_channel import parse_channels, run_batch
+
+          paths, errors = parse_channels([os.environ["CHANNELS"]])
+          if errors or not 1 <= len(paths) <= 10:
+              raise SystemExit("Provide between 1 and 10 valid public channel URLs or handles.")
+          start = perf_counter()
+          failed = run_batch(paths, limit=100, channels=10, workers=50)
+          elapsed = perf_counter() - start
+          print(f"Collection time: {elapsed:.2f}s, failed channels: {failed}")
+          seen = set()
+          channels = set()
+          for file in Path(".").glob("*.json"):
+              result = json.loads(file.read_text(encoding="utf-8"))
+              channel = result["channel"]
+              channels.add(channel["channel_id"])
+              for video in result["videos"]:
+                  vid = video["video_id"]
+                  if (not video["title"] or not video["thumbnail_url"].startswith("https://")
+                          or video["video_url"] != "https://www.youtube.com/watch?v=" + vid
+                          or type(video["views"]) is not int or video["views"] < 0 or vid in seen):
+                      raise SystemExit(f"Invalid or duplicate video in {file.name}")
+                  seen.add(vid)
+          summary = f"{len(channels)}/{len(paths)} channels, {len(seen)} unique videos in {elapsed:.2f}s"
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(summary, file=out)
+          if failed or len(channels) != len(paths):
+              raise SystemExit("Incomplete channel batch")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: socials-youtube-results
+          path: socials/*.json
+          if-no-files-found: warn
+          retention-days: 1

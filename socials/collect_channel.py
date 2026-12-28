@@ -1,0 +1,330 @@
+"""Collect public YouTube channels in parallel, saving one JSON file per channel."""
+import argparse
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+from pathlib import Path
+import re
+import sys
+from tempfile import NamedTemporaryFile
+import threading
+from time import perf_counter
+import unicodedata
+from urllib.parse import unquote, urlsplit
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+
+SITE = "https://www.youtube.com"
+JOB_COUNT = 60
+CHANNELS_PER_JOB = 50
+MAX_REQUESTS = 50
+PAGE_SIZE = 30
+VIDEO_DETAILS = "/youtubei/v1/player?prettyPrint=false&fields=videoDetails(videoId,title,viewCount,thumbnail)"
+PAGE_FIELDS = (
+    "onResponseReceivedActions/appendContinuationItemsAction/continuationItems("
+    "richItemRenderer/content(lockupViewModel/contentId,videoRenderer/videoId),"
+    "continuationItemRenderer/continuationEndpoint/continuationCommand/token)"
+)
+local = threading.local()
+
+
+def fetch(path, payload=None):
+    if not hasattr(local, "session"):
+        session = requests.Session()
+        session.headers["Accept-Language"] = "en-US,en;q=0.9"
+        retry = Retry(total=2, backoff_factor=1, status_forcelist=(502, 503, 504),
+                      allowed_methods={"GET", "POST"})
+        session.mount("https://", HTTPAdapter(max_retries=retry))
+        local.session = session
+    response = local.session.request("POST" if payload else "GET", SITE + path,
+                                     json=payload, timeout=(8, 25))
+    response.raise_for_status()
+    return response.json() if payload else response.content.decode("utf-8")
+
+
+def channel_path(value):
+    value = value.strip()
+    if value.startswith("@"):
+        value = SITE + "/" + value
+    url = urlsplit(value if "://" in value else "https://" + value)
+    if url.hostname not in ("youtube.com", "www.youtube.com", "m.youtube.com"):
+        raise ValueError("Expected a YouTube channel URL or @handle")
+    path = unicodedata.normalize("NFC", unquote(url.path))
+    if path.startswith("/@"):
+        handle = path.split("/")[1][1:]
+        if handle and all(c.isalnum() or c in "._-·" or unicodedata.category(c).startswith("M")
+                          for c in handle):
+            return "/@" + handle
+    match = re.match(r"^/channel/(UC[a-zA-Z0-9_-]{22})(?:/|$)", path)
+    if match:
+        return "/channel/" + match[1]
+    raise ValueError("Use a /@handle or /channel/ID link")
+
+
+def embedded(html, key):
+    marker = re.search(key + r"\s*", html)
+    if not marker:
+        raise ValueError(f"Missing public page data ({key})")
+    return json.JSONDecoder().raw_decode(html, marker.end())[0]
+
+
+def find(obj, name):
+    if isinstance(obj, dict):
+        if name in obj:
+            return obj[name]
+        obj = obj.values()
+    elif not isinstance(obj, list):
+        return None
+    for child in obj:
+        found = find(child, name)
+        if found is not None:
+            return found
+    return None
+
+
+def count(label):
+    match = re.match(r"([\d,.]+)\s*([KMB]?)\b", label.strip(), re.I)
+    if not match:
+        raise ValueError(f"Unrecognized count {label!r}")
+    scale = {"": 1, "K": 1000, "M": 1000000, "B": 1000000000}[match[2].upper()]
+    return int(Decimal(match[1].replace(",", "")) * scale)
+
+
+def browse(context, token, fields=None):
+    query = "&fields=" + fields if fields else ""
+    return fetch("/youtubei/v1/browse?prettyPrint=false" + query,
+                 {"context": context, "continuation": token})
+
+
+def latest_ids(items, context, limit, requests_pool):
+    ids, tokens = set(), set()
+    while True:
+        token = None
+        for item in items:
+            if "continuationItemRenderer" in item:
+                token = find(item, "continuationCommand")["token"]
+                continue
+            content = item.get("richItemRenderer", {}).get("content", {})
+            video_id = (content.get("lockupViewModel", {}).get("contentId")
+                        or content.get("videoRenderer", {}).get("videoId"))
+            if video_id and video_id not in ids and re.fullmatch(r"[a-zA-Z0-9_-]{11}", video_id):
+                ids.add(video_id)
+                yield video_id
+                if len(ids) == limit:
+                    return
+        if not token:
+            return
+        if token in tokens:
+            raise ValueError("Repeated page while loading videos")
+        tokens.add(token)
+        page = requests_pool.submit(browse, context, token, PAGE_FIELDS).result()
+        items = find(page, "continuationItems")
+        if not items:
+            raise ValueError("Could not read the next video page")
+
+
+def video_record(video_id, player):
+    path = "/watch?v=" + video_id
+    details = player.get("videoDetails") or {}
+    images = [img for img in details.get("thumbnail", {}).get("thumbnails", []) if img.get("url")]
+    if (details.get("videoId") != video_id or not str(details.get("viewCount")).isdigit()
+            or not details.get("title") or not images):
+        raise ValueError(f"Missing public video data for {SITE}{path}")
+    return {
+        "video_id": video_id,
+        "title": details["title"],
+        "views": int(details["viewCount"]),
+        "thumbnail_url": max(images, key=lambda img: img.get("width", 0))["url"],
+        "video_url": SITE + path,
+    }
+
+
+def video_info(video_id, context):
+    try:
+        player = fetch(VIDEO_DETAILS, {"context": context, "videoId": video_id})
+        return video_record(video_id, player)
+    except ValueError:
+        # Incomplete metadata must never become a zero or a rounded view count.
+        html = fetch("/watch?v=" + video_id + "&hl=en&gl=US")
+        return video_record(video_id, embedded(html, r"var ytInitialPlayerResponse\s*="))
+
+
+def channel_info(path, meta, context, token):
+    about = find(browse(context, token), "aboutChannelViewModel")
+    if not about:
+        raise ValueError("Channel About panel unavailable")
+    subs = about.get("subscriberCountText")
+    return {
+        "channel_id": meta["externalId"],
+        "name": meta["title"],
+        "url": SITE + path,
+        "subscriber_count": count(subs) if subs else None,
+        "total_videos": count(about["videoCountText"]),
+    }
+
+
+def collect_channel(path, limit, pool, window):
+    html = pool.submit(fetch, path + "/videos?hl=en&gl=US").result()
+    data = embedded(html, r"var ytInitialData\s*=")
+    context = embedded(html, r'"INNERTUBE_CONTEXT":')
+    meta = data["metadata"]["channelMetadataRenderer"]
+    token = find(data["header"], "continuationCommand")["token"]
+    tabs = data["contents"]["twoColumnBrowseResultsRenderer"]["tabs"]
+    selected = next((t["tabRenderer"] for t in tabs if t.get("tabRenderer", {}).get("selected")), {})
+    if selected.get("title") != "Videos":
+        raise ValueError("Channel has no public Videos tab")
+    items = selected["content"]["richGridRenderer"]["contents"]
+    del html, data
+    # Bound queued work so even the last channel gets a turn on the shared pool.
+    info = pool.submit(channel_info, path, meta, context, token)
+    pending = deque()
+    videos = []
+    try:
+        for vid in latest_ids(items, context, limit, pool):
+            if len(pending) >= window:
+                videos.append(pending.popleft().result())
+            pending.append(pool.submit(video_info, vid, context))
+        channel = info.result()
+        if not pending:
+            raise ValueError("No public video entries found")
+        videos.extend(job.result() for job in pending)
+    finally:
+        info.cancel()
+        for job in pending:
+            job.cancel()
+    return {"collected_at": datetime.now(timezone.utc).isoformat(),
+            "channel": channel, "videos": videos}
+
+
+def collect(path, limit, workers=PAGE_SIZE):
+    """Single-channel entry point for callers importing this module."""
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return collect_channel(path, limit, pool, workers * 2)
+
+
+def parse_channels(lines):
+    unique = {}
+    errors = []
+    for line in lines:
+        for value in re.split(r"[\s,;]+", line.strip().lstrip("\ufeff")):
+            if not value:
+                continue
+            try:
+                path = channel_path(value)
+            except ValueError as exc:
+                errors.append(f"{value}: {exc}")
+                continue
+            key = path.casefold() if path.startswith("/@") else path
+            unique.setdefault(key, path)
+    return list(unique.values()), errors
+
+
+def save_channel(path, result):
+    name = path.rsplit("/", 1)[-1].lstrip("@")
+    output = Path(__file__).resolve().with_name(name + ".json")
+    # A failed fetch or write must leave the previous complete export intact.
+    tmp = None
+    try:
+        with NamedTemporaryFile(dir=output.parent, encoding="utf-8", mode="w", delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(result, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        tmp.replace(output)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+    return output
+
+
+def run_batch(paths, limit, channels, workers):
+    active = min(len(paths), channels, workers)
+    if not active:
+        return 0
+    workers = min(workers, active * min(limit + 1, PAGE_SIZE))
+    window = 2 * ((workers + active - 1) // active)
+    print(f"{len(paths)} channels | up to {active} at once | {workers} shared request workers", flush=True)
+    failures = done = 0
+    remaining = iter(paths)
+    running = {}
+    # Coordinators only schedule work. All HTTP calls use the same bounded pool.
+    with ThreadPoolExecutor(max_workers=workers) as pool, ThreadPoolExecutor(max_workers=active) as coordinators:
+        while True:
+            while len(running) < active:
+                path = next(remaining, None)
+                if path is None:
+                    break
+                running[coordinators.submit(collect_channel, path, limit, pool, window)] = path
+            if not running:
+                break
+            completed, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in completed:
+                path = running.pop(future)
+                done += 1
+                try:
+                    result = future.result()
+                    output = save_channel(path, result)
+                except Exception as exc:
+                    failures += 1
+                    print(f"[{done}/{len(paths)}] Failed {path}: {exc}", file=sys.stderr, flush=True)
+                    continue
+                print(f"[{done}/{len(paths)}] {result['channel']['name']} | "
+                      f"{len(result['videos'])} videos | {output.name}", flush=True)
+    return failures
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("channels", nargs="*", help="YouTube links or @handles")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--paste", action="store_true", help="Paste channels, then enter a blank line")
+    source.add_argument("--file", type=Path, help="Text file containing channel links or handles")
+    parser.add_argument("--limit", type=int, default=100, help="Videos per channel (default 100)")
+    parser.add_argument("--parallel", type=int, default=CHANNELS_PER_JOB, help="Concurrent channels (1-50)")
+    parser.add_argument("--workers", type=int, default=MAX_REQUESTS, help="Shared HTTP workers (1-50)")
+    parser.add_argument("--job", type=int, help="Process just one job (1-60). Omit for a local batch.")
+    args = parser.parse_args()
+    if args.limit <= 0:
+        parser.error("limit must be positive")
+    if not 1 <= args.workers <= MAX_REQUESTS or not 1 <= args.parallel <= CHANNELS_PER_JOB:
+        parser.error("workers and parallel must each be between 1 and 50")
+    if args.job is not None and not 1 <= args.job <= JOB_COUNT:
+        parser.error(f"job must be between 1 and {JOB_COUNT}")
+    lines = list(args.channels)
+    if args.file:
+        lines.extend(args.file.read_text(encoding="utf-8-sig").splitlines())
+    elif args.paste:
+        print("Paste channel URLs or @handles. Press Enter on an empty line to start.", flush=True)
+        for line in sys.stdin:
+            if not line.strip():
+                break
+            lines.append(line)
+    elif not lines:
+        if not sys.stdin.isatty():
+            lines.extend(sys.stdin)
+        if not lines and args.job is None:
+            lines.append("@markiplier")
+    paths, errors = parse_channels(lines)
+    for error in errors:
+        print(f"Skipped {error}", file=sys.stderr)
+    if not paths:
+        parser.error("No valid channels supplied")
+    if args.job is not None:
+        # Every job receives the same input. Deduplicate before partitioning.
+        paths = paths[args.job - 1::JOB_COUNT]
+        print(f"Job {args.job}/{JOB_COUNT} | {len(paths)} assigned")
+    start = perf_counter()
+    failed = run_batch(paths, args.limit, args.parallel, args.workers)
+    print(f"Saved {len(paths)-failed} | failed {failed} | invalid {len(errors)} | {perf_counter()-start:.2f}s")
+    return int(bool(failed or errors))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as exc:
+        sys.exit(f"Collection failed. {exc}")
