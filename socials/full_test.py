@@ -53,6 +53,7 @@ class Sample:
         self.expired = frozenset(expired)
         self.matcher = matcher
         self.channel = None
+        self.collected_at = None
         self.videos = {}
         self.errors = {}
         self.error = self.blocked = None
@@ -180,7 +181,10 @@ class Sample:
                 code = self.failure(exc)
                 if previous is None:
                     self.errors[vid] = code
-        self.collected_at = datetime.now(timezone.utc).isoformat()
+        # The chart uses one UTC point per channel batch. Retrying missing
+        # fields after midnight must not move the batch into the next day.
+        if self.collected_at is None:
+            self.collected_at = datetime.now(timezone.utc).isoformat()
 
     def needs_retry(self):
         if self.error:

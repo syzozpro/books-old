@@ -1,5 +1,6 @@
 """Exercise the matcher's collector boundary, including encrypted retries."""
 from contextlib import chdir, redirect_stdout
+from datetime import datetime
 import gzip
 from io import StringIO
 import json
@@ -115,3 +116,26 @@ class SteamCollectionTest(unittest.TestCase):
         restored = batch.Sample.restore(sample.record(), [], expired=[OLDER], matcher=self.matcher)
         self.assertFalse(restored.needs_retry())
         self.assertEqual(restored.record()["videos"], [])
+
+    def test_date_retries_do_not_move_observation_across_utc_midnight(self):
+        first = "2026-12-24T23:59:45+00:00"
+        later = "2026-12-25T00:10:00+00:00"
+        item = player(NEW, "Marble Forest", "")
+        del item["microformat"]
+        sample = batch.Sample(PATH, [], matcher=self.matcher)
+        with patch.object(batch, "datetime") as clock, \
+             patch.object(batch, "discover", return_value=playlist(NEW)), \
+             patch.object(yt, "fetch", return_value=item), \
+             patch.object(batch, "video_info", side_effect=[
+                 requests.Timeout(), {"views": 99, "release_date": "2026-12-24"}]):
+            clock.now.return_value = datetime.fromisoformat(first)
+            sample.collect()
+            clock.now.return_value = datetime.fromisoformat(later)
+            for _ in range(2):
+                self.assertTrue(sample.needs_retry())
+                sample = batch.Sample.restore(sample.record(), [], matcher=self.matcher)
+                sample.collect()
+                self.assertEqual(sample.record()["collected_at"], first)
+                self.assertEqual(sample.videos[NEW]["views"], 17)
+        self.assertFalse(sample.needs_retry())
+        self.assertEqual(sample.videos[NEW]["release_date"], "2026-12-24")
