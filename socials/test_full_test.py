@@ -102,6 +102,24 @@ class TestBatch(unittest.TestCase):
         self.assertEqual(passes[-1]["outstanding"], 10)
         self.assertTrue(all(s.record()["error"] == "http_403" for s in samples))
 
+    def test_401_stops_without_a_follow_up_job(self):
+        samples = [batch.Sample("one")]
+        with patch.object(batch, "discover", side_effect=error(401)) as discover:
+            passes = simulate_jobs(samples)
+        self.assertEqual(passes, [{"attempted": 1, "outstanding": 0}])
+        discover.assert_called_once()
+        self.pause.assert_not_called()
+
+    def test_public_403_beyond_job_budget_is_deferred(self):
+        sample = batch.Sample("one", known=[])
+        with patch.object(batch, "discover", side_effect=error(403, {"Retry-After": "7200"})) as discover:
+            self.assertEqual(batch.collect_pass([sample], 0), {"attempted": 1, "outstanding": 1})
+            restored = batch.Sample.restore(sample.record(), known=[])
+            self.assertEqual(batch.collect_pass([restored], 1),
+                             {"attempted": 0, "outstanding": 1, "deferred": True})
+        discover.assert_called_once()
+        self.pause.assert_not_called()
+
     def test_retry_deferred_videos(self):
         sample = batch.Sample("one")
         with patch.object(batch, "discover", return_value=playlist("a", "b", "c")), \

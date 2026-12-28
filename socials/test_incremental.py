@@ -115,6 +115,38 @@ class IncrementalTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             batch.Sample.restore(record, known=[KNOWN])
 
+    def test_public_403_stops_each_pass_and_preserves_verified_readings(self):
+        self.discover.return_value = playlist(NEW, KNOWN)
+        full = dict(card(NEW), views=13, release_date="2026-12-01")
+        self.enrich.return_value = full
+        denied = requests.Response()
+        denied.status_code = 403
+        denied.headers["Retry-After"] = "45"
+        self.views.side_effect = [0] + [requests.HTTPError(response=denied) for _ in range(4)]
+        self.enterContext(patch.dict(os.environ, GITHUB_OUTPUT="", GITHUB_STEP_SUMMARY=""))
+        self.enterContext(patch.object(batch, "time", return_value=1000))
+        inventory = {PATH: [KNOWN, OLDER, "old00000003"]}
+        with TemporaryDirectory() as tmp, chdir(tmp), redirect_stdout(StringIO()):
+            Path("previous").mkdir()
+            for number in range(4):
+                batch.run(0, [PATH], Path("data.gz"), "test" * 10, "run", number, inventory=inventory)
+                report = json.loads(Path("summary-0.json").read_text())
+                self.assertEqual(report["retry"], number < 3)
+                self.assertEqual(report["responses"], {"http_403": 1, "http_429": 0})
+                self.assertEqual(report["progress"], {"attempted": 1, "outstanding": 1})
+                with gzip.open("data.gz") as data:
+                    record = json.load(data)
+                self.assertEqual(record["videos"], [full, {"video_id": KNOWN, "views": 0}])
+                self.assertEqual(record["errors"], {OLDER: "http_403", "old00000003": "deferred_http_403"})
+                self.assertEqual(self.views.call_count, number + 2)
+                Path("results-0.enc").replace("previous/results-0.enc")
+            with self.assertRaises(ValueError):
+                batch.run(0, [PATH], Path("data.gz"), "test" * 10, "run", 4, inventory=inventory)
+        self.assertEqual(batch.sleep.call_args_list, [call(45)] * 3)
+        self.assertEqual([c.args[0] for c in self.views.call_args_list], [KNOWN] + [OLDER] * 4)
+        self.enrich.assert_called_once()
+        self.info.assert_not_called()
+
     def test_bad_counts_are_never_saved_as_zero(self):
         self.discover.return_value = playlist(KNOWN)
         for value in (None, -1, False, "1.2K"):

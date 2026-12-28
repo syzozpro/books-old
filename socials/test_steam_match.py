@@ -62,10 +62,32 @@ class SteamMatchTest(unittest.TestCase):
         self.assertEqual(self.match("Portal 2 version 1.5"), [50])
         self.assertEqual(self.match("Portal 3 gameplay"), [])
 
-    def test_episode_and_platform_labels_do_not_displace_game(self):
+    def test_full_names_anywhere_in_video_title(self):
+        match = SteamMatcher({1: "Dirt Town", 2: "The Long Drive", 3: "Dear Passengers",
+                              4: "Dear Passenger", 5: "Terraria"}).match
+        for title, expected in (
+            ("We Hired a PROFESSIONAL to Mine Iron in Dirt Town?!", 1),
+            ("dirt town is back", 1),
+            ("i just found DIRT TOWN again", 1),
+            ("The Long Drive Finally Got a New Update!!", 2),
+            ("I Played a Clone of Dear Passengers", 3),
+            ("i played dear passsenger", 4),
+            ("My Terraria world vanished", 5),
+        ):
+            with self.subTest(title=title):
+                self.assertEqual(match(title), [expected])
+                self.assertEqual(match(title, "Steam App ID: 5"), [5])
+        self.assertEqual(match("Dirt Township"), [])
+        self.assertEqual(match("The long desert drive"), [])
+
+    def test_catalog_word_collisions_do_not_displace_game(self):
+        games = {1: "Iron", 2: "Dirt Town", **{i: f"Iron Fortress {i}" for i in range(3, 10)}}
+        self.assertEqual(SteamMatcher(games).match("Mine Iron in Dirt Town?!"), [2])
+
+    def test_mentions_survive_episode_and_platform_labels(self):
         matcher = SteamMatcher({1: "Monster Truck", 2: "BeamNG.drive", 3: "Swim", 4: "Call of Duty"})
-        self.assertEqual(matcher.match("Cars vs Bus, Monster Truck #4 – BeamNG Drive"), [2])
-        self.assertEqual(matcher.match("Swim, KILL AND RUN | Call of Duty PS5 4K"), [4])
+        self.assertEqual(matcher.match("Cars vs Bus, Monster Truck #4 – BeamNG Drive"), [1, 2])
+        self.assertEqual(matcher.match("Swim, KILL AND RUN | Call of Duty PS5 4K"), [3, 4])
 
     def test_most_specific_and_collisions(self):
         self.assertEqual(self.match("Portal 2 walkthrough | Portal gameplay"), [50, 40])
@@ -101,7 +123,7 @@ class SteamMatchTest(unittest.TestCase):
         self.assertEqual(self.match("Elden Ring + Terraria"), [30, 130])
         self.assertEqual(self.match("Terraria - Coming Soon"), [130])
         self.assertEqual(self.match("Elden Ring - Legendary gameplay"), [30])
-        self.assertEqual(self.match("Minecraft - Lucky Block"), [])
+        self.assertEqual(self.match("Minecraft - Lucky Block"), [380])
         self.assertEqual(self.match("Gameplay: Elden Ring"), [30])
 
     def test_no_weak_substrings_or_unlisted_versions(self):
@@ -113,8 +135,10 @@ class SteamMatchTest(unittest.TestCase):
                 self.assertEqual(self.match(title), [])
 
     def test_ordinary_sentences_and_video_labels_in_the_catalog(self):
-        for title in ("I got lost in the forest at night", "I am running out of control",
-                      "What happened to you?", "Minecraft - The End", "Fortnite | Game Over",
+        # Names in ordinary sentences count even without any neighboring cue.
+        self.assertEqual(self.match("I got lost in the forest at night"), [200])
+        self.assertEqual(self.match("I am running out of control"), [210])
+        for title in ("What happened to you?", "Minecraft - The End", "Fortnite | Game Over",
                       "I survived 100 days in Minecraft Hardcore", "Minecraft gameplay"):
             with self.subTest(title=title):
                 self.assertEqual(self.match(title), [])

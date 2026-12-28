@@ -11,6 +11,41 @@ from socials.collect_channel import channel_path
 from socials.inventory import checked_id, known_ids
 
 
+class SteamGames(dict):
+    """Keep the AppID-to-title interface while exposing optional matcher terms."""
+
+    def __init__(self):
+        super().__init__()
+        self.profiles = {}
+        self.common_terms = frozenset()
+
+
+def checked_common_terms(terms):
+    if (not isinstance(terms, list) or len(terms) > 100_000
+            or any(not isinstance(t, str) or not 1 <= len(t) <= 64 or t != t.lower() for t in terms)):
+        raise ValueError("Invalid common Steam terms")
+    unique = frozenset(terms)
+    if len(unique) != len(terms):
+        raise ValueError("Duplicate common Steam term")
+    return unique
+
+
+def checked_profiles(pairs, catalog):
+    profiles = {}
+    for pair in pairs:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError("Invalid Steam profile record")
+        appid, terms = pair
+        if (type(appid) is not int or appid not in catalog or appid in profiles
+                or not isinstance(terms, list) or len(terms) > 16
+                or any(not isinstance(term, str) or not 4 <= len(term) <= 40
+                       or not term.isalpha() or term.casefold() != term for term in terms)
+                or len(set(terms)) != len(terms)):
+            raise ValueError("Invalid Steam description profile")
+        profiles[appid] = terms
+    return profiles
+
+
 def add_game(games, appid, title):
     if (type(appid) is not int or not 1 <= appid <= 4294967295 or appid in games or
             not isinstance(title, str) or not title.strip()):
@@ -18,18 +53,27 @@ def add_game(games, appid, title):
     games[appid] = title
 
 
-def snapshot(stream):
+def snapshot(stream, *, descriptions=None):
     if json.loads(next(stream, "null")) != {"schema": "socials-inventory-v1"}:
         raise ValueError("Wrong snapshot schema")
-    steam, channels, owners, inventory, expired = {}, {}, {}, {}, {}
+    steam, channels, owners, inventory, expired = SteamGames(), {}, {}, {}, {}
     report = None
     raw_channels = raw_urls = raw_expired = 0
-    for line in stream:
+    for number, line in enumerate(stream, 2):
         row = json.loads(line)
         if not isinstance(row, dict) or report is not None:
             raise ValueError("Unexpected snapshot data")
-        if set(row) == {"id", "name"}:
+        if set(row) == {"common_terms"}:
+            if number != 2:
+                raise ValueError("Common Steam terms must immediately follow the schema")
+            steam.common_terms = checked_common_terms(row["common_terms"])
+        elif set(row) - {"description"} == {"id", "name"}:
             add_game(steam, row["id"], row["name"])
+            description = row.get("description", "")
+            if not isinstance(description, str):
+                raise ValueError("Invalid Steam description")
+            if descriptions is not None and description.strip():
+                descriptions[row["id"]] = description
         elif set(row) - {"expired_video_ids"} == {"handle", "video_urls"}:
             raw_channels += 1
             handle, urls, retired = row["handle"], row["video_urls"], row.get("expired_video_ids", [])
@@ -96,14 +140,21 @@ def read_worker_plan(source, key, run_id):
 
 
 def _worker_data(plan):
-    if (set(plan) != {"schema", "games", "inventory", "expired"} or plan["schema"] != "socials-plan-v2"
+    if (set(plan) - {"profiles", "common_terms"} != {"schema", "games", "inventory", "expired"}
+            or plan["schema"] != "socials-plan-v2"
             or not isinstance(plan["games"], list) or not plan["games"]):
         raise ValueError("Missing worker catalog")
-    games = {}
+    games = SteamGames()
+    if "common_terms" in plan:
+        games.common_terms = checked_common_terms(plan["common_terms"])
     for pair in plan["games"]:
         if not isinstance(pair, list) or len(pair) != 2:
             raise ValueError("Invalid Steam title record")
         add_game(games, *pair)
+    if "profiles" in plan:
+        if not isinstance(plan["profiles"], list):
+            raise ValueError("Invalid Steam profiles")
+        games.profiles = checked_profiles(plan["profiles"], games)
     inventory, expired = plan["inventory"], plan["expired"]
     if (not isinstance(inventory, dict) or not inventory or not isinstance(expired, dict)
             or inventory.keys() != expired.keys()
@@ -118,12 +169,22 @@ def prepare(source, tag, key, run_id, target):
     with TemporaryDirectory() as temp:
         path = Path(temp) / "snapshot.gz"
         transform(source, path, key, "socials/input/" + tag, decrypt=True)
+        descriptions = {}
         with gzip.open(path, "rt", encoding="utf8") as stream:
-            inventory, games, expired, report = snapshot(stream)
+            inventory, games, expired, report = snapshot(stream, descriptions=descriptions)
+        # Pairs preserve integer AppIDs and retain duplicate game titles.
+        plan = dict(schema="socials-plan-v2", games=list(games.items()), inventory=inventory, expired=expired)
+        if games.common_terms:
+            plan["common_terms"] = sorted(games.common_terms)
+        if descriptions:
+            from socials.description_match import compact_profiles
+            profiles = compact_profiles(descriptions)
+            if not isinstance(profiles, dict):
+                raise ValueError("Invalid Steam profiles")
+            plan["profiles"] = list(checked_profiles(profiles.items(), descriptions).items())
+            del descriptions, profiles
         with gzip.open(path, "wt", encoding="utf8") as stream:
-            # Pairs preserve integer AppIDs and retain duplicate game titles.
-            json.dump(dict(schema="socials-plan-v2", games=list(games.items()),
-                           inventory=inventory, expired=expired), stream, separators=(",", ":"), ensure_ascii=False)
+            json.dump(plan, stream, separators=(",", ":"), ensure_ascii=False)
         transform(path, target, key, "socials/plan/" + run_id)
         return report
 

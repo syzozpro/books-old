@@ -22,8 +22,10 @@ from socials.inventory import split_videos
 
 RETRY_PASSES = 3
 RETRY_SECONDS = 5
-REFUSED = {"http_401", "http_403"}
-BLOCKED = REFUSED | {"http_429"}
+# Stop this channel immediately. Public 403 and 429 responses can be retried
+# only by the remaining follow-up jobs, after any server-requested delay.
+REFUSED = {"http_401"}
+BLOCKED = REFUSED | {"http_403", "http_429"}
 SKIPPED = "no_regular_videos"
 PERMANENT = {"http_404", "http_410", SKIPPED}
 
@@ -69,7 +71,7 @@ class Sample:
             self.responses[code] += 1
         if code in BLOCKED:
             self.blocked = code
-        if self.incremental and code in REFUSED:
+        if code in REFUSED:
             self.refused = code
         if isinstance(exc, requests.HTTPError) and exc.response is not None:
             try:

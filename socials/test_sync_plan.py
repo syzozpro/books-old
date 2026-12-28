@@ -2,12 +2,15 @@
 import gzip
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from cryptography.exceptions import InvalidTag
 from catalog_pipeline.artifact_crypto import transform
-from socials.sync_plan import inventory_rows, prepare, read_plan, read_worker_plan
+from socials.sync_plan import SteamGames, inventory_rows, prepare, read_plan, read_worker_plan, snapshot
 
 
 class SyncPlanTests(unittest.TestCase):
@@ -38,8 +41,95 @@ class SyncPlanTests(unittest.TestCase):
         self.assertEqual(read_plan(path, key, "99"), inventory)
         self.assertEqual(read_worker_plan(path, key, "99"),
                          (inventory, {432: "Game"}, {"/@Example": [], "/@new": []}))
+        self.assertEqual(read_worker_plan(path, key, "99")[1].profiles, {})
+        self.assertEqual(read_worker_plan(path, key, "99")[1].common_terms, frozenset())
         with self.assertRaises(InvalidTag):
             read_worker_plan(path, key, "100")
+
+    def test_common_terms_only_in_encrypted_worker_catalog(self):
+        terms = ["0", "1440p", "co-op", "café", "全員", "x" * 64]
+        self.rows.insert(1, {"common_terms": terms})
+        _, source, _, _ = snapshot(iter(map(json.dumps, self.rows)))
+        totals, path, key = self.create_plan()
+        _, loaded, _ = read_worker_plan(path, key, "99")
+        for games in (source, loaded):
+            self.assertIsInstance(games, SteamGames)
+            self.assertEqual(dict(games.items()), {432: "Game"})
+            self.assertIsInstance(games.common_terms, frozenset)
+            self.assertEqual(games.common_terms, frozenset(terms))
+        self.assertEqual(totals, dict(steam=1, channels=2, video_urls=1, duplicate_channels=1, duplicate_urls=1))
+
+    def test_common_terms_must_be_unique_lowercase_and_immediately_after_schema(self):
+        common = {"common_terms": []}
+        for rows in ([self.rows[0], common, common, *self.rows[1:]],
+                     [*self.rows[:2], common, *self.rows[2:]],
+                     [self.rows[0], dict(common, extra=1), *self.rows[1:]]):
+            with self.assertRaises(ValueError):
+                snapshot(iter(map(json.dumps, rows)))
+        terms = list(map(str, range(100_000)))
+        def read(values):
+            rows = [self.rows[0], {"common_terms": values}, *self.rows[1:]]
+            return snapshot(iter(map(json.dumps, rows)))[1].common_terms
+        self.assertEqual(read([]), frozenset())
+        self.assertEqual(len(read(terms)), 100_000)
+        for bad in (None, {}, "word", [""], [True], ["A"], ["x" * 65], ["same", "same"], terms + ["extra"]):
+            with self.assertRaises(ValueError):
+                read(bad)
+
+    def test_descriptions_compacted_once_and_never_delivered_to_workers(self):
+        descriptions = {432: "Private factory simulation with magnetic rails.",
+                        439: "Explore an archipelago on a submarine."}
+        self.rows[1]["description"] = descriptions[432]
+        self.rows[2:2] = [{"id": 439, "name": "Game", "description": descriptions[439]},
+                          {"id": 440, "name": "No description"},
+                          {"id": 441, "name": "Blank", "description": " "}]
+        self.rows[-1]["steam"] = 4
+        profiles = {432: ["magnetic", "rails", "usine"], 439: ["archipelago", "海底探検"]}
+        compact = Mock(return_value=profiles)
+        with patch.dict(sys.modules, {"socials.description_match": SimpleNamespace(compact_profiles=compact)}):
+            totals, path, key = self.create_plan()
+        inventory, games, expired = read_worker_plan(path, key, "99")
+        self.assertEqual(read_plan(path, key, "99"), inventory)
+        compact.assert_called_once_with(descriptions)
+        self.assertEqual(dict(games.items()), {432: "Game", 439: "Game", 440: "No description", 441: "Blank"})
+        self.assertEqual(games.profiles, profiles)
+        self.assertEqual(expired, {"/@Example": [], "/@new": []})
+        decoded = path.with_name("decoded.gz")
+        transform(path, decoded, key, "socials/plan/99", decrypt=True)
+        with gzip.open(decoded, "rt", encoding="utf8") as stream:
+            plan = json.load(stream)
+        self.assertEqual(set(plan), {"schema", "inventory", "expired", "games", "profiles"})
+        self.assertEqual(dict(plan["profiles"]), profiles)
+        self.assertEqual(totals, dict(steam=4, channels=2, video_urls=1, duplicate_channels=1, duplicate_urls=1))
+        for text in descriptions.values():
+            self.assertNotIn(text, json.dumps(plan))
+
+    def test_invalid_profile_output_not_written(self):
+        self.rows[1]["description"] = "A private raw description"
+        for bad in (None, {433: ["random"]}, {432: ["A private raw description"]},
+                    {432: ["duplicate", "duplicate"]}):
+            module = SimpleNamespace(compact_profiles=Mock(return_value=bad))
+            with self.subTest(bad=bad), patch.dict(sys.modules, {"socials.description_match": module}):
+                with self.assertRaises(ValueError):
+                    self.create_plan()
+
+    def test_worker_rejects_invalid_profile_shapes_and_foreign_ids(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        key = "x" * 64
+        source, target = folder / "data.gz", folder / "channels.enc"
+        inventory = {"/@example": []}
+        plan = dict(schema="socials-plan-v2", games=[[432, "Game"]], inventory=inventory, expired=inventory)
+        terms = ["term" + chr(97 + i) for i in range(17)]
+        for profiles in (None, {}, [None], [[432]], [[432, "raw"]], [[432, [True]]],
+                         [[432, ["z" * 41]]], [[432, ["two words"]]], [[432, terms]],
+                         [[432, ["same", "same"]]], [[432, []], [432, []]], [[433, []]],
+                         [["432", []]], [[True, []]]):
+            with self.subTest(profiles=profiles):
+                with gzip.open(source, "wt") as out:
+                    json.dump(dict(plan, profiles=profiles), out)
+                transform(source, target, key, "socials/plan/99")
+                with self.assertRaises(ValueError):
+                    read_worker_plan(target, key, "99")
 
     def test_steam_titles_and_expired_ids_survive_only_in_encrypted_plan(self):
         title = "Le café / 星の町"
@@ -70,7 +160,8 @@ class SyncPlanTests(unittest.TestCase):
 
     def test_reject_invalid_steam_or_extra_fields(self):
         for bad in ({"id": True}, {"id": 4294967296}, {"id": 0}, {"id": "1"},
-                    {"name": " "}, {"account_id": 12}):
+                    {"name": " "}, {"account_id": 12}, {"description": None},
+                    {"description": []}, {"description": "test", "extra": 1}):
             rows = [self.rows[0], dict(self.rows[1], **bad), *self.rows[2:]]
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 inventory_rows(iter(map(json.dumps, rows)))
@@ -82,6 +173,7 @@ class SyncPlanTests(unittest.TestCase):
         legacy = {"/@example": []}
         plan = dict(schema="socials-plan-v2", games=[[432, "Game"]], inventory=legacy, expired=legacy)
         for payload in (legacy, dict(plan, expired={}), dict(plan, games=[]),
+                        dict(plan, common_terms=["same", "same"]), dict(plan, common_terms=["Upper"]),
                         dict(plan, games=plan["games"] * 2), dict(plan, games=[1234]),
                         dict(plan, account_id=42)):
             with gzip.open(source, "wt") as out:

@@ -1,4 +1,5 @@
 """Offline Steam attribution. Build one read-only name index per worker."""
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 import re
 import unicodedata
@@ -16,7 +17,6 @@ _WORDS = re.compile(r"[^\W_]+")
 _MARKS = str.maketrans("│┃║∣", "||||", "®™©'’")
 _COMPOUND = re.compile(r"(?<=[^\W\d_]{2})[-‐](?=[^\W\d_]{2})")
 _BREAK = re.compile(r"[-–—|:;,/+&!?()\[\]{}【】「」]")
-_SUBTITLE = re.compile(r"[:–—]|\s-\s")
 # Preserve a boundary where video metadata appeared. A timestamp or rating
 # after a title must not turn the game into its numbered sequel.
 _METADATA = re.compile(
@@ -28,11 +28,6 @@ _METADATA = re.compile(
 _NEXT_VERSION = re.compile(
     r"(?:[0-9]+|ii|iii|iv|v|vi|vii|viii|ix|x|remaster(?:ed)?|remake|redux|"
     r"definitive|deluxe|ultimate|enhanced|anniversary|vr)")
-_BEFORE = frozenset(
-    "play playing played beat beating tried testing gameplay walkthrough review trailer stream vs versus".split())
-_AFTER = frozenset(
-    "game gameplay walkthrough playthrough speedrun run review trailer demo guide episode ep part "
-    "stream livestream update highlights mods boss vs versus".split())
 # These are frequent video labels even when an identically named game exists.
 _LABELS = frozenset(
     "a an the of on in is this it you me my to we all and game games gaming new first last "
@@ -41,7 +36,8 @@ _LABELS = frozenset(
     "episode update highlights ending look reaction reactions clips shorts challenge demo "
     "multiplayer online survival horror simulator battle royale chapter season "
     "what happened end over beginning early access release time day one "
-    "benchmark finale boss".split())
+    "benchmark finale boss coming soon return controller legendary inside control without "
+    "unboxing impressions days difficulty everything need if what".split())
 _ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7",
           "viii": "8", "ix": "9", "x": "10"}
 
@@ -57,41 +53,7 @@ def _key(words):
     return " ".join(words)
 
 
-def _evidence(title, tokens, words, start, end):
-    """Rank a direct gameplay cue above a distinctive name above a bare label."""
-    phrase = words[start:end]
-    length = sum(map(len, phrase))
-    if length < 4 or all(word in _LABELS or word.isdecimal() for word in phrase):
-        return 0
-    before = words[start - 1] if start else ""
-    after = words[end] if end < len(words) else ""
-    left = title[tokens[start - 1].end():tokens[start].start()] if before else ""
-    right = title[tokens[end - 1].end():tokens[end].start()] if after else ""
-    if _NEXT_VERSION.fullmatch(after) and not _BREAK.search(right) and "#" not in right:
-        return 0
-    left_break, right_break = _BREAK.search(left), _BREAK.search(right)
-    cue = ((before in _BEFORE and not left_break) or (after in _AFTER and not right_break)
-           or "+" in left + right or "&" in left + right)
-    isolated = ((not before or left_break or before in _BEFORE)
-                and (not after or right_break or after in _AFTER or "#" in right))
-    if len(phrase) == 1 and (not isolated or (before and length < 6 and not cue)):
-        return 0
-    # In "Game - Chapter" or "Game: Mode" the heading is stronger evidence
-    # than a mode or chapter name, even if the heading isn't in the catalog.
-    if not before and _SUBTITLE.search(right):
-        return 3
-    if _SUBTITLE.search(left):
-        if start == 1 and before not in _LABELS and before not in _BEFORE and not cue:
-            return 0
-        if len(phrase) == 1:
-            return 2 if cue else 1
-    # Long phrases such as "lost in the forest" are game names too. In the
-    # middle of an ordinary sentence require an adjacent gameplay cue.
-    if cue:
-        return 3
-    if not isolated:
-        return 0
-    return 2 if "#" not in right and sum(w not in _LABELS for w in phrase) >= 2 else 1
+_EXCESS = re.compile(r"([^\W\d_])\1{2,}")
 
 
 class SteamMatcher:
@@ -101,12 +63,19 @@ class SteamMatcher:
             (row["appid"], row["name"]) for row in games)
         self._ids = set()
         self._names = {}
-        lengths = set()
+        self._ambiguous = {}
+        self._descriptions = None
+        if getattr(games, "profiles", None):
+            from socials.description_match import DescriptionMatcher
+            self._descriptions = DescriptionMatcher(games.profiles)
+        frequency = Counter()
+        self._starts = defaultdict(set)
         for appid, name in items:
             if type(appid) is not int or not 1 <= appid < 2**32 or not isinstance(name, str):
                 raise ValueError("Invalid Steam game")
             self._ids.add(appid)
             normalized = _normalize(name)
+            frequency.update(set(_WORDS.findall(normalized)))
             # Join only catalog hyphens inside words (Middle-earth → MiddleEarth).
             # Never join arbitrary neighboring words or split arbitrary compounds.
             joined = _COMPOUND.sub("", normalized) if "-" in normalized or "‐" in normalized else normalized
@@ -117,41 +86,72 @@ class SteamMatcher:
                     continue
                 key = _key(words)
                 # Retain ambiguous names as blockers for shorter overlapping titles.
-                if self._names.setdefault(key, appid) != appid:
-                    self._names[key] = None
-                lengths.add(len(words))
-        self._lengths = sorted(lengths, reverse=True)
+                existing = self._names.setdefault(key, appid)
+                if existing != appid:
+                    self._ambiguous.setdefault(key, {existing}).add(appid)
+                self._starts[words[0]].add(len(words))
+        # A standalone word shared by many catalog titles ("From", "Iron")
+        # is ambiguous without corroboration. Never test the surrounding words.
+        self._common = set(getattr(games, "common_terms", ()))
+        if not self._common:
+            self._common = {w for w, count in frequency.items() if count > 5 and w in self._names}
 
     def match(self, title, description=""):
-        """Return unique catalog IDs in mention order. Never infer by description text."""
+        """Explicit Steam IDs take priority over a name anywhere in the title."""
         linked = dict.fromkeys(appid for m in _APP.finditer(description or "")
                                if (appid := int(m[1])) in self._ids)
         if linked:
             return list(linked)
-        title = _METADATA.sub(" | ", _normalize(title or ""))
-        tokens = list(_WORDS.finditer(title))
+        text = _METADATA.sub(" | ", _normalize(title or ""))
+        names = self._mentions(text)
+        # Limit spelling tolerance to accidental key repeats in a multi-word
+        # name. Never let a correction displace a literal name of equal length.
+        if _EXCESS.search(text) and not any(" " in name for name in names):
+            corrected = self._mentions(_WORDS.sub(
+                lambda m: m[0] if m[0] in _ROMAN else _EXCESS.sub(r"\1\1", m[0]), text))
+            if any(" " in name for name in corrected):
+                names = corrected
+        ids = [self._names[name] for name in names if name not in self._ambiguous
+               and name not in self._common]
+        if ids:
+            return list(dict.fromkeys(ids))
+        if self._descriptions and description:
+            choices = set().union(*(self._ambiguous[name] for name in names if name in self._ambiguous))
+            return self._descriptions.match(title or "", description, choices or None)
+        return []
+
+    def _mentions(self, text):
+        tokens = list(_WORDS.finditer(text))
         words = [t[0] for t in tokens]
-        claimed = set()
+        # Consider only lengths of names that start with the current word.
         hits = []
-        # Scan only title n-grams, longest first. No loop over the game inventory.
-        for size in self._lengths:
-            for start in range(len(words) - size + 1):
+        for start, word in enumerate(words):
+            for size in self._starts.get(word, ()):
                 end = start + size
-                key = _key(words[start:end])
-                if key not in self._names or not claimed.isdisjoint(range(start, end)):
+                if end > len(words):
                     continue
-                if size > 1 and "|" in title[tokens[start].start():tokens[end - 1].end()]:
+                phrase = words[start:end]
+                key = _key(phrase)
+                if key not in self._names:
                     continue
-                # "Portal #2" is an episode of Portal, not Portal 2.
-                if (size > 1 and words[end - 1].isdigit()
-                        and "#" in title[tokens[end - 2].end():tokens[end - 1].start()]):
+                if (sum(map(len, phrase)) < 4 or
+                        all(w in _LABELS or w.isdecimal() for w in phrase)):
                     continue
-                claimed.update(range(start, end))
-                appid = self._names[key]
-                evidence = _evidence(title, tokens, words, start, end)
-                if appid and evidence:
-                    hits.append((start, appid, evidence))
-        # Keep comparisons and independently cued games in mention order.
-        # A weaker subtitle must not add a second game to a clear match.
-        strongest = max((value for _, _, value in hits), default=0)
-        return list(dict.fromkeys(appid for _, appid, value in sorted(hits) if value == strongest))
+                if size > 1:
+                    if "|" in text[tokens[start].start():tokens[end - 1].end()]:
+                        continue
+                    if words[end - 1].isdigit() and "#" in text[tokens[end - 2].end():tokens[end - 1].start()]:
+                        continue
+                if end < len(words) and _NEXT_VERSION.fullmatch(words[end]):
+                    gap = text[tokens[end - 1].end():tokens[end].start()]
+                    if not _BREAK.search(gap) and "#" not in gap:
+                        continue
+                hits.append((-size, start, key))
+        claimed = set()
+        mentions = []
+        for neg_size, start, key in sorted(hits):
+            span = range(start, start - neg_size)
+            if claimed.isdisjoint(span):
+                claimed.update(span)
+                mentions.append((start, key))
+        return [name for _, name in sorted(mentions)]

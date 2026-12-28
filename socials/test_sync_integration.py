@@ -49,8 +49,15 @@ class SyncIntegrationTest(unittest.TestCase):
                 verify_sync.check_new({**video, **fields}, {})
 
     def test_snapshot_to_host_with_date_and_count_retries(self):
+        self.snapshot_to_host(429)
+
+    def test_public_403_retries_same_endpoint_in_next_job(self):
+        self.snapshot_to_host(403)
+
+    def snapshot_to_host(self, blocked):
         self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
-        self.enterContext(patch.object(full_test, "sleep"))
+        pause = self.enterContext(patch.object(full_test, "sleep"))
+        self.enterContext(patch.object(full_test, "time", return_value=1000))
         logs = self.enterContext(redirect_stdout(StringIO()))
         key, run, tag = "offline-test" * 4, "981", "social-input-cycle-1234"
         self.enterContext(patch.dict(os.environ, INPUT_TAG=tag, GITHUB_RUN_ID=run, GITHUB_RUN_ATTEMPT="2",
@@ -92,7 +99,7 @@ class SyncIntegrationTest(unittest.TestCase):
                     dateText=dict(simpleText="Premiered Dec 24, 2026")))]))
             elif path == yt.VIDEO_VIEWS:
                 if os.environ["ROUND"] == "0":
-                    response.status_code, body = 429, ""
+                    response.status_code, body = blocked, ""
                     response.headers["Retry-After"] = "60"
                 else:
                     body = json.dumps(dict(viewCountEntity=dict(viewCountNumber="0")))
@@ -123,6 +130,7 @@ class SyncIntegrationTest(unittest.TestCase):
                             (yt.VIDEO_DATE, INCOMPLETE), (yt.VIDEO_VIEWS, KNOWN)])
         self.assertFalse(any(path.startswith("/watch") for path, _ in calls))
         self.assertNotIn(OLDER, str(calls))
+        pause.assert_called_once_with(60)
 
         # Only an earlier attempt's unused trailing retry may be ignored.
         stale = Path("passes/socials-pass-2-slot-0")
@@ -138,7 +146,7 @@ class SyncIntegrationTest(unittest.TestCase):
         verify_sync.main()
         report = json.loads(Path("summary.json").read_bytes())
         self.assertEqual(report["retry_jobs"], 1)
-        self.assertEqual(report["responses"], {"http_403": 0, "http_429": 1})
+        self.assertEqual(report["responses"], {"http_403": int(blocked == 403), "http_429": int(blocked == 429)})
         self.assertEqual(report["primary"]["missing_dates"], 2)
         self.assertEqual(report["primary"]["dated"], 2)
         self.assertEqual(report["primary"]["estimated_dates"], 1)
@@ -164,7 +172,7 @@ class SyncIntegrationTest(unittest.TestCase):
         self.assertNotIn("@private", logs.getvalue() + Path("step.md").read_text())
         self.assertNotIn("Description stays private", json.dumps(record) + logs.getvalue())
 
-    def test_metadata_refusal_stops_immediately_and_only_rate_limit_is_deferred(self):
+    def test_metadata_stops_immediately_and_only_401_is_terminal(self):
         for status in (401, 403, 429):
             with self.subTest(status=status):
                 sample = full_test.Sample("/@private", [], matcher=SteamMatcher({41111: "Marble Forest"}))
@@ -181,7 +189,7 @@ class SyncIntegrationTest(unittest.TestCase):
                 self.assertEqual(fetch.call_args.args[1], yt.SITE + yt.VIDEO_METADATA)
                 self.assertEqual(sample.errors, {NEW: f"http_{status}"})
                 restored = full_test.Sample.restore(sample.record(), [])
-                self.assertEqual(sample.needs_retry(), status == 429)
-                self.assertEqual(restored.needs_retry(), status == 429)
-                if status == 429:
+                self.assertEqual(sample.needs_retry(), status in (403, 429))
+                self.assertEqual(restored.needs_retry(), status in (403, 429))
+                if status in (403, 429):
                     self.assertEqual(restored.retry_after, 1060)
