@@ -9,7 +9,7 @@ on:
       mode:
         description: "Channel and video collection method"
         type: choice
-        options: [direct, flaresolverr, watch]
+        options: [direct, watch]
         default: direct
 
 permissions:
@@ -33,16 +33,6 @@ jobs:
           python-version: '3.12'
       - name: Install collector dependencies
         run: python -m pip install requests==2.33.1
-      - name: Start local channel page renderer
-        if: inputs.mode == 'flaresolverr'
-        run: |
-          docker run -d --name channel-pages -p 127.0.0.1:8191:8191 \
-            --shm-size=1g -e DISABLE_MEDIA=true ghcr.io/flaresolverr/flaresolverr:v3.5.2
-          for attempt in $(seq 1 30); do
-            if curl -fs --max-time 2 http://127.0.0.1:8191/; then exit 0; fi
-            sleep 2
-          done
-          exit 1
       - name: Collect and verify up to 100 videos per channel
         working-directory: socials
         env:
@@ -63,7 +53,7 @@ jobs:
           print(f"Collection mode: {mode}")
           start = perf_counter()
           failed = run_batch(paths, limit=100, channels=10, workers=10 if mode == "watch" else 50,
-                             watch_only=mode == "watch", flaresolverr=mode == "flaresolverr")
+                             watch_only=mode == "watch")
           elapsed = perf_counter() - start
           print(f"Collection time: {elapsed:.2f}s, failed channels: {failed}")
           seen = set()
@@ -86,9 +76,6 @@ jobs:
           if failed or len(channels) != len(paths):
               raise SystemExit("Incomplete channel batch")
           PY
-      - name: Stop channel page renderer
-        if: always() && inputs.mode == 'flaresolverr'
-        run: docker rm -f channel-pages
       - uses: actions/upload-artifact@v7
         if: always()
         with:
