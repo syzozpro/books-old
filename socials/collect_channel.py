@@ -31,6 +31,7 @@ PAGE_FIELDS = (
     "continuationItemRenderer/continuationEndpoint/continuationCommand/token)"
 )
 local = threading.local()
+browser_slots = threading.BoundedSemaphore(2)
 
 
 def fetch(path, payload=None):
@@ -64,6 +65,31 @@ def channel_path(value):
     if match:
         return "/channel/" + match[1]
     raise ValueError("Use a /@handle or /channel/ID link")
+
+
+def channel_page(path, flaresolverr):
+    page = path + "/videos?hl=en&gl=US"
+    if not flaresolverr:
+        return fetch(page)
+    # Only render public channel HTML. The JSON requests use the normal client.
+    with browser_slots:
+        response = requests.post(
+            "http://127.0.0.1:8191/v1",
+            json={"cmd": "request.get", "url": SITE + page, "maxTimeout": 45000},
+            timeout=(4, 55), allow_redirects=False,
+        )
+        response.raise_for_status()
+        result = response.json()
+    solution = result.get("solution") or {}
+    if result.get("status") != "ok" or solution.get("status") != 200:
+        raise ValueError(f"FlareSolverr channel page failed (HTTP {solution.get('status')})")
+    if urlsplit(solution.get("url", "")).hostname != "www.youtube.com":
+        raise ValueError("Channel page redirected outside YouTube")
+    html = solution.get("response")
+    if not isinstance(html, str) or not html:
+        raise ValueError("FlareSolverr returned an empty channel page")
+    print(f"FlareSolverr loaded {path} ({len(html):,} characters)", flush=True)
+    return html
 
 
 def embedded(html, key):
@@ -195,8 +221,8 @@ def channel_info(path, meta, context, token):
     }
 
 
-def collect_channel(path, limit, pool, window, watch_only=False):
-    html = pool.submit(fetch, path + "/videos?hl=en&gl=US").result()
+def collect_channel(path, limit, pool, window, watch_only=False, flaresolverr=False):
+    html = pool.submit(channel_page, path, flaresolverr).result()
     data = embedded(html, r"var ytInitialData\s*=")
     context = embedded(html, r'"INNERTUBE_CONTEXT":')
     meta = data["metadata"]["channelMetadataRenderer"]
@@ -228,10 +254,10 @@ def collect_channel(path, limit, pool, window, watch_only=False):
             "channel": channel, "videos": videos}
 
 
-def collect(path, limit, workers=PAGE_SIZE):
+def collect(path, limit, workers=PAGE_SIZE, *, flaresolverr=False):
     """Single-channel entry point for callers importing this module."""
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return collect_channel(path, limit, pool, workers * 2)
+        return collect_channel(path, limit, pool, workers * 2, flaresolverr=flaresolverr)
 
 
 def parse_channels(lines):
@@ -268,7 +294,7 @@ def save_channel(path, result):
     return output
 
 
-def run_batch(paths, limit, channels, workers, watch_only=False):
+def run_batch(paths, limit, channels, workers, watch_only=False, flaresolverr=False):
     active = min(len(paths), channels, workers)
     if not active:
         return 0
@@ -285,7 +311,7 @@ def run_batch(paths, limit, channels, workers, watch_only=False):
                 path = next(remaining, None)
                 if path is None:
                     break
-                job = coordinators.submit(collect_channel, path, limit, pool, window, watch_only)
+                job = coordinators.submit(collect_channel, path, limit, pool, window, watch_only, flaresolverr)
                 running[job] = path
             if not running:
                 break
@@ -313,6 +339,8 @@ def main():
     source.add_argument("--file", type=Path, help="Text file containing channel links or handles")
     parser.add_argument("--limit", type=int, default=100, help="Videos per channel (default 100)")
     parser.add_argument("--watch-only", action="store_true", help="Read video details from public watch pages")
+    parser.add_argument("--flaresolverr", action="store_true",
+                        help="Load channel pages via local FlareSolverr on port 8191")
     parser.add_argument("--parallel", type=int, default=CHANNELS_PER_JOB, help="Concurrent channels (1-50)")
     parser.add_argument("--workers", type=int, default=MAX_REQUESTS, help="Shared HTTP workers (1-50)")
     parser.add_argument("--job", type=int, help="Process just one job (1-60). Omit for a local batch.")
@@ -347,7 +375,7 @@ def main():
         paths = paths[args.job - 1::JOB_COUNT]
         print(f"Job {args.job}/{JOB_COUNT} | {len(paths)} assigned")
     start = perf_counter()
-    failed = run_batch(paths, args.limit, args.parallel, args.workers, args.watch_only)
+    failed = run_batch(paths, args.limit, args.parallel, args.workers, args.watch_only, args.flaresolverr)
     print(f"Saved {len(paths)-failed} | failed {failed} | invalid {len(errors)} | {perf_counter()-start:.2f}s")
     return int(bool(failed or errors))
 
