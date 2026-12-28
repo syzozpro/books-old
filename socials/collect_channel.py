@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile
 import threading
 from time import perf_counter, sleep
 import unicodedata
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
@@ -27,6 +27,7 @@ MAX_REQUESTS = 50
 PAGE_SIZE = 30
 VIDEO_DETAILS = ("/youtubei/v1/player?prettyPrint=false&fields=videoDetails(videoId,title,viewCount,thumbnail),"
                  "microformat/playerMicroformatRenderer/publishDate")
+VIDEO_WITH_DESCRIPTION = VIDEO_DETAILS.replace("viewCount,thumbnail", "viewCount,thumbnail,shortDescription")
 METADATA_QUERY = "/youtubei/v1/updated_metadata?prettyPrint=false&fields="
 VIEW_FIELDS = ("frameworkUpdates/entityBatchUpdate/mutations/payload/"
                "viewCountEntity(viewCountNumber,unlabeledViewCountValue)")
@@ -271,43 +272,86 @@ def video_record(video_id, player):
     }
 
 
-def watch_record(video_id, html):
-    try:
-        video = video_record(video_id, embedded(html, r"\bytInitialPlayerResponse\s*="))
-    except ValueError:
-        # The public view counter can be present even without player details.
-        data = initial_data(html)
-        current = data.get("currentVideoEndpoint", {}).get("watchEndpoint", {}).get("videoId")
-        primary = find(data.get("contents"), "videoPrimaryInfoRenderer") or {}
-        counter = find(primary, "videoViewCountRenderer") or {}
-        title = "".join(run["text"] for run in primary.get("title", {}).get("runs", []))
-        views = str(counter.get("originalViewCount", ""))
-        if current != video_id or not title or not views.isdigit():
-            raise ValueError(f"Missing exact public metadata for {video_id}") from None
-        return {"video_id": video_id, "title": title, "views": int(views),
-                **release_fields(primary.get("dateText")),
-                "thumbnail_url": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
-                "video_url": f"{SITE}/watch?v={video_id}"}
-    if not video["release_date"] and "ytInitialData" in html:
+def player_description(video_id, player):
+    details = player.get("videoDetails") or {}
+    description = details.get("shortDescription")
+    return description if details.get("videoId") == video_id and isinstance(description, str) else ""
+
+
+def description_links(contents):
+    # Watch pages abbreviate visible URLs (even in the middle of an app ID).
+    # Use the author's actual link targets. Never follow redirects.
+    secondary = find(contents, "videoSecondaryInfoRenderer") or {}
+    description = secondary.get("attributedDescription") or {}
+    links = []
+    for run in description.get("commandRuns", []):
+        endpoint = find(run, "urlEndpoint") or {}
+        url = endpoint.get("url") or ""
         try:
-            primary = find(initial_data(html).get("contents"), "videoPrimaryInfoRenderer") or {}
-            video.update(release_fields(primary.get("dateText")))
+            parts = urlsplit(url)
+            if parts.path == "/redirect" and parts.netloc in ("", "www.youtube.com", "youtube.com"):
+                url = parse_qs(parts.query).get("q", [""])[0]
         except ValueError:
-            pass
+            continue
+        links.append(url)
+    return "\n".join(links)
+
+
+def watch_record(video_id, html, *, matcher=None, description=""):
+    try:
+        player = embedded(html, r"\bytInitialPlayerResponse\s*=")
+        # A partial player response can carry the full Steam URL without a counter.
+        description = player_description(video_id, player) or description
+        video = video_record(video_id, player)
+    except ValueError:
+        video = None
+    if video is None or not video["release_date"] or (matcher is not None and not description):
+        try:
+            data = initial_data(html)
+        except ValueError:
+            if video is None:
+                raise
+            data = {}
+        current = data.get("currentVideoEndpoint", {}).get("watchEndpoint", {}).get("videoId")
+        contents = data.get("contents")
+        primary = find(contents, "videoPrimaryInfoRenderer") or {}
+        if video is None:
+            # The public view counter can be present even without player details.
+            counter = find(primary, "videoViewCountRenderer") or {}
+            title = "".join(run["text"] for run in primary.get("title", {}).get("runs", []))
+            views = str(counter.get("originalViewCount", ""))
+            if current != video_id or not title or not views.isdigit():
+                raise ValueError(f"Missing exact public metadata for {video_id}")
+            video = {"video_id": video_id, "title": title, "views": int(views),
+                     "thumbnail_url": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                     "video_url": f"{SITE}/watch?v={video_id}"}
+        if current in (None, video_id) and not video.get("release_date"):
+            video.update(release_fields(primary.get("dateText")))
+        if current == video_id and matcher is not None and not description:
+            description = description_links(contents)
+    if matcher is not None:
+        video["steam_appids"] = matcher.match(video["title"], description)
     return video
 
 
-def video_info(video_id, context, watch_only=False):
+def video_info(video_id, context, watch_only=False, *, matcher=None):
+    description = ""
     if not watch_only:
         try:
-            player = fetch(VIDEO_DETAILS, {"context": context, "videoId": video_id})
-            return video_record(video_id, player)
+            query = VIDEO_WITH_DESCRIPTION if matcher is not None else VIDEO_DETAILS
+            player = fetch(query, {"context": context, "videoId": video_id})
+            description = player_description(video_id, player)
+            video = video_record(video_id, player)
         except ValueError:
             pass
+        else:
+            if matcher is not None:
+                video["steam_appids"] = matcher.match(video["title"], description)
+            return video
     for attempt in range(3):
         html = fetch("/watch?v=" + video_id + "&hl=en&gl=US")
         try:
-            return watch_record(video_id, html)
+            return watch_record(video_id, html, matcher=matcher, description=description)
         except ValueError as exc:
             # A script can mention ytInitialData even if the actual JSON was cut off.
             if getattr(local, "defer_retries", False) or "</html>" in html.lower() or attempt == 2:
@@ -403,8 +447,12 @@ def discover(path, limit, *, counts_only=False):
     return channel, context, rows, "videos"
 
 
-def enrich(row, context, watch_only=False, *, date_error=None):
+def enrich(row, context, watch_only=False, *, date_error=None, matcher=None):
     vid = row["video_id"]
+    if matcher is not None:
+        # Fetch details, description, exact views and date together on first sight.
+        # The description is consumed by the matcher and never added to the record.
+        return video_info(vid, context, watch_only=context is None, matcher=matcher)
     if "title" in row and not watch_only:
         try:
             stats = video_stats(vid, context)

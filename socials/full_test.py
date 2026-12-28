@@ -45,11 +45,13 @@ def defer_retries():
 class Sample:
     """Keep successful readings and playlist order across encrypted job artifacts."""
 
-    def __init__(self, path, known=None):
+    def __init__(self, path, known=None, *, expired=(), matcher=None):
         self.path = path
         # The inventory identifies refreshes. Only readings from this run go into videos.
         self.incremental = known is not None
         self.known = dict.fromkeys(known or ())
+        self.expired = frozenset(expired)
+        self.matcher = matcher
         self.channel = None
         self.videos = {}
         self.errors = {}
@@ -77,10 +79,17 @@ class Sample:
                 raise ValueError("Unexpected metadata for known video")
         elif "release_date" not in video:
             raise ValueError("Incomplete video reading")
+        elif self.matcher is not None:
+            appids = video.get("steam_appids")
+            if (not isinstance(appids, list) or any(type(i) is not int or i <= 0 for i in appids)
+                    or len(set(appids)) != len(appids)
+                    or video.keys() - {"video_id", "title", "views", "thumbnail_url", "video_url",
+                                       "release_date", "release_date_estimated", "steam_appids"}):
+                raise ValueError("Invalid Steam video reading")
 
     @classmethod
-    def restore(cls, record, known=None):
-        item = cls(record["path"], known)
+    def restore(cls, record, known=None, *, expired=(), matcher=None):
+        item = cls(record["path"], known, expired=expired, matcher=matcher)
         item.retry_after = record.get("retry_after", 0)
         item.error = record.get("error") or record.get("skipped")
         if item.error:
@@ -103,6 +112,7 @@ class Sample:
         item.discovered = record["discovered"] if item.incremental else len(ids)
         unique = set(ids)
         if (not 0 < item.discovered <= 100 or len(unique) != len(ids)
+                or not item.expired.isdisjoint(unique)
                 or not item.known.keys() <= unique or len(ids) - len(item.known) > item.discovered
                 or unique != set(item.videos) | set(item.errors)
                 or item.videos.keys() & item.errors.keys()):
@@ -118,7 +128,7 @@ class Sample:
                 if self.incremental:
                     channel, self.context, rows, self.source = discover(self.path, 100, counts_only=True)
                     self.discovered = len(rows)
-                    new, refresh = split_videos(rows, self.known)
+                    new, refresh = split_videos(rows, self.known, self.expired)
                     self.rows = new + [{"video_id": vid} for vid in refresh]
                     self.channel = {k: channel[k] for k in ("subscriber_count", "total_videos")}
                 else:
@@ -161,7 +171,8 @@ class Sample:
                     if vid in self.known:
                         video = {"video_id": vid, "views": video_views(vid, self.context)}
                     else:
-                        video = enrich(row, self.context, watch_only="title" not in row, date_error=self.failure)
+                        video = enrich(row, self.context, watch_only="title" not in row,
+                                       date_error=self.failure, matcher=self.matcher)
                     self.check_reading(vid, video)
                     self.videos[vid] = video
                     self.errors.pop(vid, None)
@@ -220,7 +231,7 @@ def collect_pass(samples, number):
     return dict(attempted=len(pending), outstanding=sum(s.needs_retry() for s in samples))
 
 
-def restore(slot, dest, key, run_id, number, paths, inventory=None):
+def restore(slot, dest, key, run_id, number, paths, inventory=None, *, expired=None, matcher=None):
     transform(Path("previous") / f"results-{slot}.enc", dest, key,
               f"socials-{run_id}-{slot}-{number - 1}", decrypt=True)
     with gzip.open(dest, "rt", encoding="utf8") as saved:
@@ -230,22 +241,29 @@ def restore(slot, dest, key, run_id, number, paths, inventory=None):
             if index >= len(paths) or record.get("path") != paths[index]:
                 raise ValueError("The checkpoint does not match this partition")
             known = inventory[record["path"]] if inventory is not None else None
-            samples.append(Sample.restore(record, known))
+            retired = expired[record["path"]] if expired is not None else ()
+            samples.append(Sample.restore(record, known, expired=retired, matcher=matcher))
     if len(samples) != len(paths):
         raise ValueError("The checkpoint does not match this partition")
     return samples
 
 
-def run(slot, inputs, dest, key, run_id, number=0, *, inventory=None):
+def run(slot, inputs, dest, key, run_id, number=0, *, inventory=None, expired=None, matcher=None):
     if not 0 <= number <= RETRY_PASSES:
         raise ValueError("Invalid retry number")
     paths = inputs[slot::JOB_COUNT]
     if inventory is not None and any(not isinstance(inventory.get(path), list) for path in paths):
         raise ValueError("Missing or invalid channel inventory")
-    samples = (restore(slot, dest, key, run_id, number, paths, inventory) if number else
-               [Sample(path, inventory[path] if inventory is not None else None) for path in paths])
+    if number:
+        samples = restore(slot, dest, key, run_id, number, paths, inventory, expired=expired, matcher=matcher)
+    else:
+        samples = [Sample(path, inventory[path] if inventory is not None else None,
+                          expired=expired[path] if expired is not None else (), matcher=matcher)
+                   for path in paths]
     totals = Counter(assigned=len(samples), new=0, refreshed=0, dated=0, estimated_dates=0,
                      missing_dates=0, exact=0, missing=0)
+    if matcher is not None:
+        totals.update(matched=0, unmatched=0)
     failures = Counter()
     start = perf_counter()
     print(f"Slot {slot}: {len(samples)} assigned, up to {min(MAX_REQUESTS, CHANNELS_PER_JOB)} "
@@ -273,6 +291,9 @@ def run(slot, inputs, dest, key, run_id, number=0, *, inventory=None):
             totals["icons"] += int(bool(sample.channel.get("icon_url")))
             totals["exact"] += n
             totals["new"] += len(new)
+            if matcher is not None:
+                matched = sum(bool(v["steam_appids"]) for v in new)
+                totals.update(matched=matched, unmatched=len(new) - matched)
             totals["refreshed"] += n - len(new)
             totals["dated"] += dated
             totals["missing_dates"] += len(new) - dated
@@ -285,6 +306,8 @@ def run(slot, inputs, dest, key, run_id, number=0, *, inventory=None):
     report = dict(slot=slot, seconds=round(perf_counter()-start, 2), totals=totals,
                   zero_readings=not totals["exact"],
                   failures=failures, round=number, progress=progress, retry=retry)
+    if inventory is not None:
+        report["run_attempt"] = int(os.environ.get("GITHUB_RUN_ATTEMPT", "1"))
     Path(f"summary-{slot}.json").write_text(json.dumps(report))
     print(json.dumps(report))
     if os.environ.get('GITHUB_OUTPUT'):
@@ -314,11 +337,14 @@ def main():
         raise ValueError("Invalid job index")
     with TemporaryDirectory() as temp:
         if os.environ.get("SOCIALS_SYNC") == "true":
-            from socials.sync_plan import read_plan
+            from socials.steam_match import SteamMatcher
+            from socials.sync_plan import read_worker_plan
             run_id = os.environ["GITHUB_RUN_ID"]
-            inventory = read_plan("input/channels.enc", key, run_id)
+            inventory, games, expired = read_worker_plan("input/channels.enc", key, run_id)
+            matcher = SteamMatcher(games)
+            del games
             run(slot, list(inventory), Path(temp) / "results.jsonl.gz", key, run_id,
-                int(os.environ.get("ROUND", "0")), inventory=inventory)
+                int(os.environ.get("ROUND", "0")), inventory=inventory, expired=expired, matcher=matcher)
             return
         plan = Path(temp) / "channels.json"
         transform("input/channels.enc", plan, key, "socials-plan-v1", decrypt=True)

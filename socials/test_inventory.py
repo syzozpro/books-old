@@ -60,3 +60,13 @@ class InventoryTest(unittest.TestCase):
         for rows, known in (([{}], []), ([{"video_id": "invalid"}], []), ([], [None])):
             with self.subTest(rows=rows, known=known), self.assertRaises(ValueError):
                 split_videos(rows, known)
+
+    def test_expired_uploads_are_neither_discovered_nor_refreshed(self):
+        rows = [{"video_id": vid} for vid in ("expired0001", "new00000001", "old00000001", "expired0001")]
+        self.assertEqual(split_videos(rows, ["old00000001"], expired=["expired0001"]),
+                         ([rows[1]], ["old00000001"]))
+        self.assertEqual(split_videos(rows[:1], [], ["expired0001"]), ([], []))
+        with self.assertRaises(ValueError):
+            split_videos(rows, ["expired0001"], ["expired0001"])
+        with self.assertRaises(ValueError):
+            split_videos(rows, [], ["invalid"])

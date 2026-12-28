@@ -1,4 +1,4 @@
-"""Validate the encrypted host inventory once and distribute a channel-only plan."""
+"""Prepare the encrypted, run-scoped channel inventory and Steam title index."""
 import gzip
 import json
 import os
@@ -8,59 +8,108 @@ from tempfile import TemporaryDirectory
 
 from catalog_pipeline.artifact_crypto import transform
 from socials.collect_channel import channel_path
-from socials.inventory import known_ids
+from socials.inventory import checked_id, known_ids
 
 
-def inventory_rows(stream):
-    if json.loads(next(stream)) != {"schema": "socials-inventory-v1"}:
+def add_game(games, appid, title):
+    if (type(appid) is not int or not 1 <= appid <= 4294967295 or appid in games or
+            not isinstance(title, str) or not title.strip()):
+        raise ValueError("Invalid or duplicate Steam game")
+    games[appid] = title
+
+
+def snapshot(stream):
+    if json.loads(next(stream, "null")) != {"schema": "socials-inventory-v1"}:
         raise ValueError("Wrong snapshot schema")
-    steam, channels, owners, inventory = set(), {}, {}, {}
+    steam, channels, owners, inventory, expired = {}, {}, {}, {}, {}
     report = None
-    raw_channels = raw_urls = 0
+    raw_channels = raw_urls = raw_expired = 0
     for line in stream:
         row = json.loads(line)
-        if report is not None:
-            raise ValueError("Unexpected data after snapshot footer")
+        if not isinstance(row, dict) or report is not None:
+            raise ValueError("Unexpected snapshot data")
         if set(row) == {"id", "name"}:
-            if (type(row["id"]) is not int or row["id"] <= 0 or row["id"] in steam or
-                    not isinstance(row["name"], str) or not row["name"].strip()):
-                raise ValueError("Invalid or duplicate Steam game")
-            steam.add(row["id"])
-        elif set(row) == {"handle", "video_urls"}:
+            add_game(steam, row["id"], row["name"])
+        elif set(row) - {"expired_video_ids"} == {"handle", "video_urls"}:
             raw_channels += 1
-            handle, urls = row["handle"], row["video_urls"]
-            if not isinstance(handle, str) or not handle.startswith("@") or not isinstance(urls, list):
+            handle, urls, retired = row["handle"], row["video_urls"], row.get("expired_video_ids", [])
+            if (not isinstance(handle, str) or not handle.startswith("@") or
+                    not isinstance(urls, list) or not isinstance(retired, list)):
                 raise ValueError("Invalid channel entry")
             path = channel_path(handle)
             if path != "/" + handle:
                 raise ValueError("Noncanonical channel")
             path = channels.setdefault(path.lower(), path)
             raw_urls += len(urls)
-            ids = inventory.setdefault(path, [])
-            for vid in known_ids(urls):
-                owner = owners.get(vid)
-                if owner is None:
-                    owners[vid] = path
-                    ids.append(vid)
-                elif owner != path:
-                    raise ValueError("Conflicting video ownership")
+            raw_expired += len(retired)
+            for is_expired, target, videos in ((False, inventory, known_ids(urls)),
+                                               (True, expired, map(checked_id, retired))):
+                ids = target.setdefault(path, [])
+                for vid in videos:
+                    owner = owners.get(vid)
+                    if owner is None:
+                        owners[vid] = (path, is_expired)
+                        ids.append(vid)
+                    elif owner != (path, is_expired):
+                        raise ValueError("Conflicting video ownership or expiration")
         else:
             report = row
-    if not inventory or not steam or report != {"steam": len(steam), "channels": raw_channels, "video_urls": raw_urls}:
+    expected = dict(steam=len(steam), channels=raw_channels, video_urls=raw_urls)
+    if raw_expired or (report and "expired_video_ids" in report):
+        expected["expired_video_ids"] = raw_expired
+    if not inventory or not steam or report != expected or any(type(n) is not int for n in report.values()):
         raise ValueError("Empty or incomplete server snapshot")
-    return inventory, dict(steam=len(steam), channels=len(inventory), video_urls=len(owners),
-                           duplicate_channels=raw_channels-len(inventory), duplicate_urls=raw_urls-len(owners))
+    live = sum(map(len, inventory.values()))
+    totals = dict(steam=len(steam), channels=len(inventory), video_urls=live,
+                  duplicate_channels=raw_channels-len(inventory), duplicate_urls=raw_urls-live)
+    if "expired_video_ids" in expected:
+        totals["expired_video_ids"] = len(owners) - live
+    return inventory, steam, expired, totals
 
 
-def read_plan(source, key, run_id):
+def inventory_rows(stream):
+    inventory, _, _, report = snapshot(stream)
+    return inventory, report
+
+
+def _load(source, key, run_id):
     with TemporaryDirectory() as temp:
         path = Path(temp) / "inventory.gz"
         transform(source, path, key, "socials/plan/" + run_id, decrypt=True)
         with gzip.open(path, "rt", encoding="utf8") as stream:
-            inventory = json.load(stream)
-        if not isinstance(inventory, dict) or not inventory:
-            raise ValueError("Empty worker plan")
-        return inventory
+            plan = json.load(stream)
+    if not isinstance(plan, dict) or not plan:
+        raise ValueError("Empty worker plan")
+    return plan
+
+
+def read_plan(source, key, run_id):
+    """Inventory-only readers also accept historical channel-only artifacts."""
+    plan = _load(source, key, run_id)
+    if "schema" not in plan:
+        return plan
+    return _worker_data(plan)[0]
+
+
+def read_worker_plan(source, key, run_id):
+    return _worker_data(_load(source, key, run_id))
+
+
+def _worker_data(plan):
+    if (set(plan) != {"schema", "games", "inventory", "expired"} or plan["schema"] != "socials-plan-v2"
+            or not isinstance(plan["games"], list) or not plan["games"]):
+        raise ValueError("Missing worker catalog")
+    games = {}
+    for pair in plan["games"]:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("Invalid Steam title record")
+        add_game(games, *pair)
+    inventory, expired = plan["inventory"], plan["expired"]
+    if (not isinstance(inventory, dict) or not inventory or not isinstance(expired, dict)
+            or inventory.keys() != expired.keys()
+            or any(not isinstance(ids, list) for group in (inventory, expired) for ids in group.values())):
+        raise ValueError("Incomplete channel assignments")
+    return inventory, games, expired
 
 
 def prepare(source, tag, key, run_id, target):
@@ -70,9 +119,11 @@ def prepare(source, tag, key, run_id, target):
         path = Path(temp) / "snapshot.gz"
         transform(source, path, key, "socials/input/" + tag, decrypt=True)
         with gzip.open(path, "rt", encoding="utf8") as stream:
-            inventory, report = inventory_rows(stream)
+            inventory, games, expired, report = snapshot(stream)
         with gzip.open(path, "wt", encoding="utf8") as stream:
-            json.dump(inventory, stream, separators=(",", ":"))
+            # Pairs preserve integer AppIDs and retain duplicate game titles.
+            json.dump(dict(schema="socials-plan-v2", games=list(games.items()),
+                           inventory=inventory, expired=expired), stream, separators=(",", ":"), ensure_ascii=False)
         transform(path, target, key, "socials/plan/" + run_id)
         return report
 

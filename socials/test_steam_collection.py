@@ -1,0 +1,117 @@
+"""Exercise the matcher's collector boundary, including encrypted retries."""
+from contextlib import chdir, redirect_stdout
+import gzip
+from io import StringIO
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import requests
+
+from catalog_pipeline.artifact_crypto import transform
+from socials import collect_channel as yt, full_test as batch
+from socials.steam_match import SteamMatcher
+from socials.test_incremental import KNOWN, NEW, OLDER, PATH, playlist
+
+
+GAMES = {41111: "Marble Forest", 52222: "Clockwork Garden"}
+SECOND, THIRD = "new00000002", "new00000003"
+SECRET_TEXT = "description must never leave the parser"
+
+
+def player(vid, title, description):
+    return {"videoDetails": {
+                "videoId": vid, "title": title, "viewCount": "17",
+                "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/thumbnail.jpg"}]},
+                "shortDescription": description,
+            }, "microformat": {"playerMicroformatRenderer": {"publishDate": "2026-12-24"}}}
+
+
+class SteamCollectionTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("requests.Session.request", side_effect=AssertionError("offline")))
+        self.matcher = SteamMatcher(GAMES)
+
+    def test_worker_plan_mixed_results_and_retry(self):
+        self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
+        self.enterContext(patch.object(batch, "sleep"))
+        self.enterContext(patch.object(batch, "discover", return_value=playlist(NEW, SECOND, THIRD, KNOWN, OLDER)))
+        key = "test" * 10
+        self.enterContext(patch.dict(os.environ, GITHUB_OUTPUT="", GITHUB_STEP_SUMMARY="", SLOT="0",
+                                     GITHUB_RUN_ID="711", GITHUB_RUN_ATTEMPT="3", SOCIALS_SYNC="true"))
+        Path("input").mkdir()
+        Path("previous").mkdir()
+        with gzip.open("plan.gz", "wt") as out:
+            json.dump(dict(schema="socials-plan-v2", games=list(GAMES.items()),
+                           inventory={PATH: [KNOWN]}, expired={PATH: [OLDER]}), out)
+        transform("plan.gz", "input/channels.enc", key, "socials/plan/711")
+        fetch = self.enterContext(patch.object(yt, "fetch", side_effect=[
+            player(NEW, "Marble Forest", SECRET_TEXT + "\nhttps://store.steampowered.com/app/52222/"),
+            player(SECOND, "Marble Forest - Gameplay", "Clockwork Garden"),
+            player(THIRD, "An unrelated upload", "Marble Forest"),
+            requests.Timeout(), {"viewCountEntity": {"viewCountNumber": "0"}},
+        ]))
+        logs = self.enterContext(redirect_stdout(StringIO()))
+        for n in (0, 1):
+            os.environ.update(BENCH_KEY=key, ROUND=str(n))
+            batch.main()
+            summary = json.loads(Path("summary-0.json").read_text())
+            self.assertEqual(summary["run_attempt"], 3)
+            self.assertIs(summary["retry"], n == 0)
+            self.assertEqual(summary["totals"]["matched"], 2)
+            self.assertEqual(summary["totals"]["unmatched"], 1)
+            self.assertEqual(summary["totals"]["refreshed"], n)
+            transform("results-0.enc", "check.gz", key, f"socials-711-0-{n}", decrypt=True)
+            with gzip.open("check.gz") as saved:
+                record = json.load(saved)
+            self.assertNotIn(SECRET_TEXT, json.dumps(record) + logs.getvalue())
+            self.assertNotIn(OLDER, json.dumps(record))
+            self.assertEqual([v["steam_appids"] for v in record["videos"][:3]], [[52222], [41111], []])
+            Path("results-0.enc").replace("previous/results-0.enc")
+        self.assertEqual(record["videos"][-1], {"video_id": KNOWN, "views": 0})
+        self.assertEqual([c.args[0] for c in fetch.call_args_list],
+                         [yt.VIDEO_WITH_DESCRIPTION] * 3 + [yt.VIDEO_VIEWS] * 2)
+        self.assertEqual([c.args[1]["videoId"] for c in fetch.call_args_list],
+                         [NEW, SECOND, THIRD, KNOWN, KNOWN])
+
+    def test_watch_fallback_uses_real_link_instead_of_truncated_display(self):
+        link = {"urlEndpoint": {"url": "/redirect?q=https%3A%2F%2Fstore.steampowered.com%2Fapp%2F52222"}}
+        data = {"currentVideoEndpoint": {"watchEndpoint": {"videoId": NEW}}, "contents": {
+            "videoPrimaryInfoRenderer": {"title": {"runs": [{"text": "Marble Forest"}]},
+                                         "videoViewCountRenderer": {"originalViewCount": "42"}},
+            "videoSecondaryInfoRenderer": {"attributedDescription": {
+                "content": "store.steampowered.com/app/52...", "commandRuns": [{"onTap": link}]}}}}
+        html = "ytInitialData = " + json.dumps(data)
+        video = yt.watch_record(NEW, html, matcher=self.matcher)
+        self.assertEqual(video["steam_appids"], [52222])
+        self.assertNotIn("redirect", json.dumps(video))
+        complete = player(NEW, "Marble Forest", "")
+        combined = "ytInitialPlayerResponse = " + json.dumps(complete) + ";\n" + html
+        video = yt.watch_record(NEW, combined, matcher=self.matcher)
+        self.assertEqual(video["steam_appids"], [52222])
+        self.assertEqual(video["views"], 17)
+
+    def test_partial_player_link_survives_missing_counter_only_for_same_video(self):
+        data = {"currentVideoEndpoint": {"watchEndpoint": {"videoId": NEW}}, "contents": {
+            "videoPrimaryInfoRenderer": {"title": {"runs": [{"text": "Marble Forest"}]},
+                                         "videoViewCountRenderer": {"originalViewCount": "42"}}}}
+        html = "ytInitialData = " + json.dumps(data)
+        for vid, expected in ((NEW, [52222]), (SECOND, [41111])):
+            partial = player(vid, "Marble Forest", "https://store.steampowered.com/app/52222/")
+            del partial["videoDetails"]["viewCount"]
+            with patch.object(yt, "fetch", side_effect=[partial, html]):
+                video = yt.video_info(NEW, {}, matcher=self.matcher)
+            self.assertEqual(video["steam_appids"], expected)
+            self.assertEqual(video["views"], 42)
+
+    def test_all_expired_does_not_reacquire_metadata(self):
+        sample = batch.Sample(PATH, [], expired=[OLDER], matcher=self.matcher)
+        with patch.object(batch, "discover", return_value=playlist(OLDER)), patch.object(yt, "fetch") as fetch:
+            sample.collect()
+        fetch.assert_not_called()
+        restored = batch.Sample.restore(sample.record(), [], expired=[OLDER], matcher=self.matcher)
+        self.assertFalse(restored.needs_retry())
+        self.assertEqual(restored.record()["videos"], [])

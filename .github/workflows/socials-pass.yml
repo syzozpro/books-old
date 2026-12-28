@@ -67,6 +67,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: socials-pass-${{ inputs.round }}-slot-${{ inputs.slot }}
+          overwrite: ${{ inputs.plan_commit == 'server' }}
           path: |
             results-*.enc
             summary-*.json

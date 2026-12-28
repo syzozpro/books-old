@@ -1,0 +1,71 @@
+import unittest
+
+from socials.steam_match import SteamMatcher
+
+
+class SteamMatchTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.match = SteamMatcher({
+            10: "Hades", 20: "Hades II", 30: "Elden Ring™", 40: "Portal",
+            50: "Portal 2", 60: "Inside", 70: "Control", 80: "No Man’s Sky",
+            90: "The Last", 100: "The Last Stand", 101: "THE LAST: STAND®",
+            110: "R.E.P.O.", 120: "Stardew Valley", 130: "Terraria",
+            140: "First Look", 150: "I", 160: "2026", 170: "猫の冒険",
+            180: "Hollow Knight", 190: "Hollow Knight: Silksong",
+            200: "Lost in the Forest", 210: "Out of Control", 220: "What Happened",
+            230: "The End", 240: "GAME OVER", 250: "Minecraft Dungeons", 260: "Rust",
+        }).match
+
+    def test_description_ids_override_title_in_order(self):
+        description = ("https://store.steampowered.com/app/20/Hades_II/?l=english\n"
+                       "Steam App ID: 10\nSteamAppID=20\nstore.steampowered.com/app/60\n"
+                       "steam://rungameid/30\nhttps://steamcommunity.com/app/50/")
+        self.assertEqual(self.match("Portal gameplay", description), [20, 10, 60, 30, 50])
+
+    def test_no_free_text_or_bare_numbers_from_description(self):
+        for text in ("10, 20 and 30", "Steam account ID 10", "Steam: 10", "Steam App ID: 999",
+                     "Hades II gameplay", "store.steampowered.com/sub/20", "steam://run/20abc",
+                     "store.steampowered.com/app/20.bad", "https://evilstore.steampowered.com/app/20",
+                     "https://not.example/store.steampowered.com/app/20", "Steam App ID: 20.7"):
+            with self.subTest(text=text):
+                self.assertEqual(self.match("Elden Ring gameplay", text), [30])
+
+    def test_normalization_and_mentions(self):
+        self.assertEqual(self.match("NO MAN'S SKY — No Mans Sky gameplay"), [80])
+        self.assertEqual(self.match("[R.E.P.O.] gameplay"), [110])
+        self.assertEqual(self.match("【猫の冒険】"), [170])
+        self.assertEqual(self.match("Stardew Valley vs Terraria | Hades II review"), [120, 130, 20])
+        self.assertEqual(self.match("My first ELDEN RING run"), [30])
+
+    def test_most_specific_and_collisions(self):
+        self.assertEqual(self.match("Portal 2 walkthrough | Portal gameplay"), [50, 40])
+        self.assertEqual(self.match("Hollow Knight - Silksong gameplay"), [190])
+        self.assertEqual(self.match("HADES II"), [20])
+        self.assertEqual(self.match("Hades 2 gameplay"), [20])
+        self.assertEqual(self.match("Portal #2 - challenging puzzles"), [40])
+        self.assertEqual(self.match("Rust: my best run"), [260])
+        self.assertEqual(self.match("The Last Stand gameplay"), [])
+        self.assertEqual(self.match("The Last Stand", "Steam_App_ID: 101"), [101])
+
+    def test_no_weak_substrings_or_unlisted_versions(self):
+        for title in ("Inside my setup", "I'm losing control", "Take control of your life",
+                      "I tried 2026 games", "First look at the game", "Portals", "SHADES",
+                      "Hades III gameplay", "Hollow Knight Remastered", "Portal 3",
+                      "Hades 3", "My Elden Ringworm story", "", None):
+            with self.subTest(title=title):
+                self.assertEqual(self.match(title), [])
+
+    def test_ordinary_sentences_and_video_labels_in_the_catalog(self):
+        for title in ("I got lost in the forest at night", "I am running out of control",
+                      "What happened to you?", "Minecraft - The End", "Fortnite | Game Over",
+                      "I survived 100 days in Minecraft Hardcore", "Minecraft gameplay"):
+            with self.subTest(title=title):
+                self.assertEqual(self.match(title), [])
+        self.assertEqual(self.match("Minecraft Dungeons gameplay"), [250])
+
+    def test_record_input_and_invalid_id(self):
+        matcher = SteamMatcher([{"appid": 10, "name": "Hades"}])
+        self.assertEqual(matcher.match("Hades gameplay", None), [10])
+        with self.assertRaises(ValueError):
+            SteamMatcher({True: "Hades"})
