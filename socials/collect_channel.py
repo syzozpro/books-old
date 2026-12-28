@@ -22,7 +22,7 @@ from urllib3.util.retry import Retry
 SITE = "https://www.youtube.com"
 JOB_COUNT = 60
 CHANNELS_PER_JOB = 50
-MAX_REQUESTS = 50
+MAX_REQUESTS = 100
 PAGE_SIZE = 30
 VIDEO_DETAILS = "/youtubei/v1/player?prettyPrint=false&fields=videoDetails(videoId,title,viewCount,thumbnail)"
 VIEW_COUNT = ("/youtubei/v1/updated_metadata?prettyPrint=false&fields="
@@ -74,6 +74,20 @@ def embedded(html, key):
     if not marker:
         raise ValueError(f"Missing public page data ({key})")
     return json.JSONDecoder().raw_decode(html, marker.end())[0]
+
+
+def initial_data(html):
+    """YouTube serves both standalone JSON script elements and JS assignments."""
+    for marker in (
+        r'\bytInitialData\s*=',
+        r'''window\s*\[\s*["']ytInitialData["']\s*\]\s*=''',
+        r'''<script\b[^>]*\sid=["']yt-initial-data["'][^>]*>''',
+    ):
+        try:
+            return embedded(html, marker)
+        except ValueError:
+            continue
+    raise ValueError("Missing channel or video JSON")
 
 
 def find(obj, name):
@@ -136,7 +150,7 @@ def playlist_videos(channel_id, limit):
         raise ValueError("Invalid YouTube channel ID")
     playlist = "UULF" + channel_id[2:]
     html = fetch("/playlist?list=" + playlist + "&hl=en&gl=US")
-    data = embedded(html, r"var ytInitialData\s*=")
+    data = initial_data(html)
     header = data.get("header", {}).get("playlistHeaderRenderer", {})
     if header.get("playlistId") != playlist:
         raise ValueError("Unexpected playlist")
@@ -194,10 +208,10 @@ def video_record(video_id, player):
 
 def watch_record(video_id, html):
     try:
-        return video_record(video_id, embedded(html, r"var ytInitialPlayerResponse\s*="))
+        return video_record(video_id, embedded(html, r"\bytInitialPlayerResponse\s*="))
     except ValueError:
         # The public view counter can be present even without player details.
-        data = embedded(html, r"var ytInitialData\s*=")
+        data = initial_data(html)
         current = data.get("currentVideoEndpoint", {}).get("watchEndpoint", {}).get("videoId")
         primary = find(data.get("contents"), "videoPrimaryInfoRenderer") or {}
         counter = find(primary, "videoViewCountRenderer") or {}
@@ -242,28 +256,45 @@ def channel_info(path, meta, context, token):
     }
 
 
-def discover(path, limit):
-    html = fetch(path + "/videos?hl=en&gl=US")
+def channel_header(html):
     try:
-        data = embedded(html, r"var ytInitialData\s*=")
+        data = initial_data(html)
         context = embedded(html, r'"INNERTUBE_CONTEXT":')
     except ValueError as exc:
         raise ValueError(f"Channel page ({len(html):,} chars): {exc}") from exc
-    meta = data["metadata"]["channelMetadataRenderer"]
-    token = find(data["header"], "continuationCommand")["token"]
+    meta = data.get("metadata", {}).get("channelMetadataRenderer")
+    if not meta:
+        raise ValueError("Channel metadata unavailable")
+    command = find(data.get("header"), "continuationCommand")
+    if not command or not command.get("token"):
+        raise ValueError("Channel About panel unavailable")
+    return data, context, meta, command["token"]
+
+
+def discover(path, limit):
+    try:
+        data, context, meta, token = channel_header(fetch(path + "/videos?hl=en&gl=US"))
+    except ValueError:
+        # A partial Videos tab may lack the channel ID. The main page also supplies it.
+        data, context, meta, token = channel_header(fetch(path + "?hl=en&gl=US"))
     tabs = data["contents"]["twoColumnBrowseResultsRenderer"]["tabs"]
     selected = next((t["tabRenderer"] for t in tabs if t.get("tabRenderer", {}).get("selected")), {})
-    if selected.get("title") != "Videos":
-        raise ValueError("Channel has no public Videos tab")
-    items = selected["content"]["richGridRenderer"]["contents"]
-    del html, data
+    url = selected.get("endpoint", {}).get("commandMetadata", {}).get("webCommandMetadata", {}).get("url", "")
+    is_videos = selected.get("title") == "Videos" or urlsplit(url).path.endswith("/videos")
+    items = selected.get("content", {}).get("richGridRenderer", {}).get("contents", [])
+    del data
     channel = channel_info(path, meta, context, token)
-    if PAGE_SIZE < limit <= 100:
+    if PAGE_SIZE < limit <= 100 or not is_videos:
         try:
             rows = playlist_videos(channel["channel_id"], limit)
             return channel, context, rows, "playlist"
+        except requests.HTTPError as exc:
+            if exc.response.status_code != 404:
+                raise
         except (KeyError, ValueError, TypeError, IndexError):
             pass
+    if not is_videos:
+        raise ValueError("No public Videos tab or readable uploads playlist")
     rows = [{"video_id": vid} for vid in latest_ids(items, context, limit)]
     if not rows:
         raise ValueError("No public video entries found")
@@ -385,13 +416,13 @@ def main():
     parser.add_argument("--limit", type=int, default=100, help="Videos per channel (default 100)")
     parser.add_argument("--watch-only", action="store_true", help="Read video details from public watch pages")
     parser.add_argument("--parallel", type=int, default=CHANNELS_PER_JOB, help="Concurrent channels (1-50)")
-    parser.add_argument("--workers", type=int, default=MAX_REQUESTS, help="Shared HTTP workers (1-50)")
+    parser.add_argument("--workers", type=int, default=MAX_REQUESTS, help="Shared HTTP workers (1-100)")
     parser.add_argument("--job", type=int, help="Process just one job (1-60). Omit for a local batch.")
     args = parser.parse_args()
     if args.limit <= 0:
         parser.error("limit must be positive")
     if not 1 <= args.workers <= MAX_REQUESTS or not 1 <= args.parallel <= CHANNELS_PER_JOB:
-        parser.error("workers and parallel must each be between 1 and 50")
+        parser.error("workers must be 1-100 and parallel must be 1-50")
     if args.job is not None and not 1 <= args.job <= JOB_COUNT:
         parser.error(f"job must be between 1 and {JOB_COUNT}")
     lines = list(args.channels)

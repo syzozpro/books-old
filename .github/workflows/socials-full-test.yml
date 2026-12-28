@@ -40,7 +40,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install --quiet requests==2.33.1 cryptography==46.0.7
-      - name: Collect latest 100 and exact views with 50 workers
+      - name: Collect latest 100 with 50 channels and 100 shared HTTP workers
         env:
           SLOT: ${{ matrix.slot }}
           BENCH_KEY: ${{ secrets.SOCIALS_TEST_ZPTPJI_01 }}

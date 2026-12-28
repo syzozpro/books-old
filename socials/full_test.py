@@ -1,6 +1,6 @@
 """Run one partition of the encrypted Socials benchmark, with aggregate-only logs."""
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from datetime import datetime, timezone
 import gzip
 import json
@@ -12,7 +12,9 @@ from time import perf_counter
 import requests
 
 from catalog_pipeline.artifact_crypto import transform
-from socials.collect_channel import CHANNELS_PER_JOB, JOB_COUNT, channel_path, discover, enrich
+from socials.collect_channel import CHANNELS_PER_JOB, JOB_COUNT, MAX_REQUESTS, channel_path, discover, enrich
+
+PER_CHANNEL = MAX_REQUESTS // CHANNELS_PER_JOB
 
 
 def reason(exc):
@@ -23,29 +25,39 @@ def reason(exc):
     return type(exc).__name__
 
 
-def channel_sample(path):
+def channel_sample(path, http):
     try:
-        channel, context, rows, source = discover(path, 100)
+        channel, context, rows, source = http.submit(discover, path, 100).result()
     except Exception as exc:
         return {"path": path, "error": reason(exc), "detail": str(exc)[:250]}
-    videos, errors = [], {}
+    videos, errors, active = {}, {}, {}
+    remaining = iter(rows)
     blocked = None
-    for row in rows:
-        vid = row["video_id"]
-        if blocked:
-            errors[vid] = blocked
-            continue
-        try:
-            video = enrich(row, context, watch_only="title" not in row)
-            if type(video["views"]) is not int or video["views"] < 0 or video["video_id"] != vid:
-                raise ValueError("Invalid reading")
-            videos.append(video)
-        except Exception as exc:
-            code = reason(exc)
-            errors[vid] = code
-            if code in ("http_403", "http_429"):
-                blocked = "deferred_" + code
-    return {"path": path, "channel": channel, "source": source, "videos": videos,
+    while True:
+        while not blocked and len(active) < PER_CHANNEL:
+            row = next(remaining, None)
+            if row is None:
+                break
+            active[http.submit(enrich, row, context, watch_only="title" not in row)] = row["video_id"]
+        if not active:
+            break
+        completed, _ = wait(active, return_when=FIRST_COMPLETED)
+        for job in completed:
+            vid = active.pop(job)
+            try:
+                video = job.result()
+                if type(video["views"]) is not int or video["views"] < 0 or video["video_id"] != vid:
+                    raise ValueError("Invalid reading")
+                videos[vid] = video
+            except Exception as exc:
+                code = reason(exc)
+                errors[vid] = code
+                if code in ("http_403", "http_429"):
+                    blocked = "deferred_" + code
+    if blocked:
+        errors.update({row["video_id"]: blocked for row in remaining})
+    ordered = [videos[row["video_id"]] for row in rows if row["video_id"] in videos]
+    return {"path": path, "channel": channel, "source": source, "videos": ordered,
             "collected_at": datetime.now(timezone.utc).isoformat(), "errors": errors}
 
 
@@ -54,9 +66,12 @@ def run(slot, inputs, dest, key, run_id):
     totals = Counter(assigned=len(paths))
     failures = Counter()
     start = perf_counter()
+    print(f"Slot {slot}: {len(paths)} assigned, {CHANNELS_PER_JOB} channels, "
+          f"{MAX_REQUESTS} shared HTTP workers, {PER_CHANNEL} per channel", flush=True)
     with gzip.open(dest, "wt", encoding="utf8", compresslevel=3) as out, \
+            ThreadPoolExecutor(max_workers=MAX_REQUESTS) as http, \
             ThreadPoolExecutor(max_workers=CHANNELS_PER_JOB) as pool:
-        pending = [pool.submit(channel_sample, path) for path in paths]
+        pending = [pool.submit(channel_sample, path, http) for path in paths]
         for job in as_completed(pending):
             result = job.result()
             out.write(json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n")
