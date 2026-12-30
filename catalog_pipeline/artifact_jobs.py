@@ -207,8 +207,6 @@ def rankings(cycle):
     from . import jobs
     from .rankings import database_snapshots
     from .steam_discovery import SteamDiscovery
-    from .steam_enrichment import ListingStatus
-    from .steam_free import store_listing_status
     import steam_rankings
     provider='steam';plan=jobs.read_plan(cycle,provider);jobs.RANKS.mkdir(exist_ok=True)
     if int(os.environ.get('GITHUB_RUN_ATTEMPT','1'))>1:
@@ -242,8 +240,8 @@ def rankings(cycle):
     with open('known.jsonl') as source:known={json.loads(line) for line in source}
     needed=sorted({entry['package'] for snapshot in snapshots for entry in snapshot['entries']}-known)
     excluded={};seq=0
-    with open('commands.jsonl','w') as output,ListingStatus(store_listing_status) as free:
-        resolver=SteamDiscovery(cycle,None,plan['tags'],free_status=free)
+    with open('commands.jsonl','w') as output, jobs.steam_sources(provider) as sources:
+        resolver=SteamDiscovery(cycle,None,plan['tags'],**sources)
         def save(action,**fields):
             nonlocal seq
             seq+=1;output.write(wire({'seq':seq,'request':{'schema':2,'cycle':cycle,'provider':provider,'action':action,**fields}})+'\n')

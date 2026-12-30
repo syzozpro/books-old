@@ -1,6 +1,6 @@
 """GitHub job entry points for the two provider workflows."""
 import argparse
-from contextlib import nullcontext
+from contextlib import closing, contextmanager
 from collections import deque
 import json
 import os
@@ -18,12 +18,22 @@ from .steam_discovery import SteamDiscovery
 from .steam_worker import SteamWorker
 from .steam_enrichment import ListingStatus
 from .steam_free import store_listing_status
+from .steam_followers import GameFollowers
 from .steam_fields import parse_store_tags
 from .rankings import database_snapshots
 
 WORKERS = 60
 PLAN = Path('pipeline-plan.json')
 RANKS = Path('pipeline-rankings')
+
+
+@contextmanager
+def steam_sources(provider):
+    if provider != 'steam':
+        yield {}
+        return
+    with ListingStatus(store_listing_status) as free_status, closing(GameFollowers()) as followers:
+        yield {'free_status': free_status, 'followers': followers}
 
 
 def provenance():
@@ -151,18 +161,18 @@ def work_lane(cycle, provider, slot, seconds, *, lane=0, lanes=1, plan=None, pre
         release_done = False
     ranking_attempts = 0
     final_discovery_attempted = False
-    with (ListingStatus(store_listing_status) if provider == 'steam' else nullcontext(None)) as free_status:
+    with steam_sources(provider) as sources:
         if provider == 'google_play':
             if 'prepared_play' in plan and prepared is None:
                 raise ValueError('Prepared Play partition required')
             discovery = PlayDiscovery(cycle, host_rpc, page_stride=WORKERS*lanes,
                                       fetch=fetch, prepared=prepared)
         else:
-            discovery = SteamDiscovery(cycle, host_rpc, plan['tags'], free_status=free_status)
+            discovery = SteamDiscovery(cycle, host_rpc, plan['tags'], **sources)
         if provider == 'steam':
             from .steam_enrichment import PublicBuilds
             from collect import fetch_engines
-            worker = SteamWorker(cycle, host_rpc, plan['tags'], builds=PublicBuilds(), engines_fn=fetch_engines, free_status=free_status)
+            worker = SteamWorker(cycle, host_rpc, plan['tags'], builds=PublicBuilds(), engines_fn=fetch_engines, **sources)
         else:
             worker = Worker(cycle, host_rpc, **({'fetch':fetch} if fetch is not None else {}))
         def discover(until, final=False):
@@ -283,12 +293,12 @@ def work_lane(cycle, provider, slot, seconds, *, lane=0, lanes=1, plan=None, pre
 
 def recover_refresh(cycle, provider, plan, deadline):
     """Use normal fenced claims: live leases wait; expired leases are reclaimed."""
-    with (ListingStatus(store_listing_status) if provider == 'steam' else nullcontext(None)) as free_status:
+    with steam_sources(provider) as sources:
         if provider == 'steam':
             from .steam_enrichment import PublicBuilds
             from collect import fetch_engines
             worker = SteamWorker(cycle, rpc, plan['tags'], builds=PublicBuilds(),
-                                 engines_fn=fetch_engines, free_status=free_status)
+                                 engines_fn=fetch_engines, **sources)
         else:
             worker = Worker(cycle, rpc)
         while time.monotonic() < deadline-70:
@@ -329,8 +339,8 @@ def finalize(cycle, provider, reports=None):
         # Validate all lists before resolving newly ranked apps in bounded chunks.
         snapshots = database_snapshots(result)
         packages = sorted({entry['package'] for snapshot in snapshots for entry in snapshot['entries']})
-        with ListingStatus(store_listing_status) as free_status:
-            resolver = SteamDiscovery(cycle, rpc, plan['tags'], free_status=free_status)
+        with steam_sources(provider) as sources:
+            resolver = SteamDiscovery(cycle, rpc, plan['tags'], **sources)
             excluded = {}
             for offset in range(0, len(packages), 1000):
                 candidates = packages[offset:offset+1000]
