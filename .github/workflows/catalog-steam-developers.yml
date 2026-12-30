@@ -1,8 +1,13 @@
-name: Steam developers
-run-name: Steam developers · cycle ${{ inputs.cycle }} · ${{ inputs.dispatch_key }}
+name: Steam follower backfill
+run-name: Steam ${{ inputs.target }} · cycle ${{ inputs.cycle }} · ${{ inputs.dispatch_key }}
 on:
   workflow_dispatch:
     inputs:
+      target:
+        type: choice
+        options: [developers, games]
+        default: developers
+        required: true
       cycle:
         type: string
         required: true
@@ -15,17 +20,17 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: catalog-steam-developers
+  group: catalog-steam-${{ inputs.target }}
   cancel-in-progress: false
 jobs:
-  developers:
+  followers:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       max-parallel: 60
       matrix:
-        slot: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59]
+        slot: ${{ fromJSON(inputs.target == 'games' && '[0,1,2,3,4,5]' || '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59]') }}
     env:
       PIPELINE_CYCLE: ${{ inputs.cycle }}
       WORKER_SLOT: ${{ matrix.slot }}
@@ -44,13 +49,14 @@ jobs:
         run: |
           [[ "$PIPELINE_CYCLE" =~ ^[1-9][0-9]*$ && "$INPUT_TAG" == "catalog-input-$PIPELINE_CYCLE-steam" ]]
           gh release download "$INPUT_TAG" --pattern "slot-$WORKER_SLOT.enc"
-      - name: Collect linked developers and encrypt the result
+      - name: Collect requested follower readings and encrypt the result
         env:
+          TARGET: ${{ inputs.target }}
           STEAM_SYNC_TOKEN: ${{ secrets.STEAM_SYNC_TOKEN }}
-        run: python -m catalog_pipeline.steam_developer_backfill --cycle "$PIPELINE_CYCLE" --slot "$WORKER_SLOT"
+        run: python -m catalog_pipeline.steam_developer_backfill --cycle "$PIPELINE_CYCLE" --slot "$WORKER_SLOT" --target "$TARGET"
       - uses: actions/upload-artifact@v4
         with:
-          name: catalog-developers-${{ inputs.cycle }}-steam-${{ matrix.slot }}
+          name: catalog-${{ inputs.target }}-${{ inputs.cycle }}-steam-${{ matrix.slot }}
           path: result.enc
           if-no-files-found: error
           retention-days: 14

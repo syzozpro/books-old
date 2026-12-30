@@ -27,6 +27,26 @@ def item(appid, clan):
 
 
 class DeveloperBackfillTests(unittest.TestCase):
+    def test_gap_fill_skips_new_batches_on_pause_and_keeps_zero(self):
+        source = Mock()
+        source.paused.side_effect = [False, True]
+        def observe(client, rows, timeout):
+            rows[0].update(followers=0, followers_checked_at=123)
+            from contextlib import nullcontext
+            return nullcontext()
+        with patch.object(job, 'observe_followers', side_effect=observe) as fetch:
+            rows, stats = job.collect_missing(list(range(1, 40)), source)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(stats, dict(assigned=39, observed=1))
+        self.assertEqual(rows[0]['followers'], 0)
+        self.assertEqual(rows[-1], dict(appid=39))
+
+    def test_listing_credit_normalization(self):
+        listing = item(1, 9)
+        listing['basic_info']['developers'].extend([{'name':' Vivid '},{'name':''}])
+        with patch.object(job, 'fetch_items', return_value={1:listing}):
+            self.assertEqual(next(job.read_credits([1],dict(listed=0,missing_listings=0,linked_games=0)))['developer'], 'Dev, Vivid')
+
     def test_foreign_batch_and_duplicate_app_rejected(self):
         bad = assignment()
         bad['claims'][0]['batch'] = 2

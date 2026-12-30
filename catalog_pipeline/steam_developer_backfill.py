@@ -1,4 +1,4 @@
-"""Collect only linked Steam developers from a previously exported game snapshot."""
+"""Collect Steam developer counts or fill game follower gaps from an isolated assignment."""
 import argparse
 import gzip
 from http.client import HTTPException
@@ -16,6 +16,7 @@ from .artifact_rpc import wire
 from .jobs import provenance
 from .steam import fetch_items, verified_game_name
 from .steam_developers import GameDevelopers, developer_rows
+from .steam_followers import GameFollowers, observe_followers
 
 
 def assigned_ids(assignment, cycle, slot):
@@ -80,7 +81,7 @@ def read_credits(batch, stats):
                     stats['linked_games'] += 1
                     entries = item['basic_info']['developers']
                     if all(isinstance(d, dict) and isinstance(d.get('name'), str) for d in entries):
-                        credit['developer'] = ', '.join(d['name'] for d in entries)[:500]
+                        credit['developer'] = ', '.join(d['name'].strip() for d in entries if d['name'].strip())[:500]
         yield {'appid': appid, 'developers': developers, **credit}
 
 
@@ -116,7 +117,17 @@ def collect(appids, source):
     return rows, stats
 
 
-def run(cycle, slot):
+def collect_missing(appids, source):
+    rows = [{'appid': appid} for appid in appids]
+    for start in range(0, len(rows), 25):
+        if source.paused():
+            break
+        with observe_followers(source, rows[start:start + 25], 15):
+            pass
+    return rows, dict(assigned=len(rows), observed=sum('followers' in r for r in rows))
+
+
+def run(cycle, slot, target='developers'):
     if cycle < 1 or not 0 <= slot < 60:
         raise ValueError('Invalid Steam cycle or slot')
     github = provenance()
@@ -130,9 +141,13 @@ def run(cycle, slot):
         if assignment.stat().st_size > 32 * 1024 * 1024:
             raise ValueError('Oversize Steam assignment')
         appids = assigned_ids(json.loads(assignment.read_bytes()), cycle, slot)
-        with GameDevelopers() as source:
-            rows, stats = collect(appids, source)
-        output = root/'developers.jsonl'
+        if target == 'games':
+            with GameFollowers() as source:
+                rows, stats = collect_missing(appids, source)
+        else:
+            with GameDevelopers() as source:
+                rows, stats = collect(appids, source)
+        output = root/f'{target}.jsonl'
         with output.open('w', encoding='utf8') as stream:
             for row in rows:
                 stream.write(wire(row) + '\n')
@@ -140,9 +155,9 @@ def run(cycle, slot):
                     input_sha256=digest(assignment), github=github, sha256=digest(output), **stats)
         manifest = root/'manifest.json'
         manifest.write_text(wire(meta), encoding='utf8')
-        pack({'manifest.json': manifest, 'developers.jsonl': output},
-             'result.enc', f'developers/{cycle}/steam/{slot}')
-        print(wire({'phase': 'steam_developers', 'slot': slot, **stats}), flush=True)
+        pack({'manifest.json': manifest, output.name: output},
+             'result.enc', f'{target}/{cycle}/steam/{slot}')
+        print(wire({'phase': 'steam_' + target, 'slot': slot, **stats}), flush=True)
 
 
 if __name__ == '__main__':
@@ -150,4 +165,5 @@ if __name__ == '__main__':
     parser.add_argument('--cycle', type=int, required=True)
     parser.add_argument('--slot', type=int, required=True)
     args = parser.parse_args()
-    run(args.cycle, args.slot)
+    parser.add_argument('--target', choices=['developers','games'], default='developers')
+    run(args.cycle, args.slot, args.target)
