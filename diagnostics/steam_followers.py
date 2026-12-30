@@ -13,17 +13,32 @@ from urllib.parse import urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 import steam_rankings
+from catalog_pipeline.steam import fetch_items
 
 
 def sample():
     ids = dict.fromkeys([5547240, 1177980, 2852140])
+    games = []
+    checked = set()
     for start in (0, 100):
         page = steam_rankings.fetch("popularwishlistfile", start, deadline=time.monotonic()+90)
         for row in page["rows"]:
             if row["appid"]:
                 ids[int(row["appid"])] = None
-            if len(ids) == 100:
-                return list(ids)
+        pending = [i for i in ids if i not in checked]
+        for offset in range(0, len(pending), 50):
+            batch = pending[offset:offset+50]
+            items = fetch_items(batch)
+            checked.update(batch)
+            for appid in batch:
+                item = items.get(appid, {})
+                if (item.get("success") == 1 and item.get("appid") == appid
+                        and item.get("item_type") == 0 and item.get("type") == 0):
+                    games.append(appid)
+                    if len(games) == 100:
+                        return games
+                else:
+                    print("Excluded non-game or unverified app", appid, item.get("type"))
     raise ValueError("Insufficient distinct Steam apps")
 
 
@@ -84,17 +99,25 @@ def cooldown(header):
         return 30
 
 
-def collect(ids):
+def collect(ids, previous=None):
+    previous = previous or {}
     rows, events = [], Counter()
     started = time.monotonic()
     followers = game_search()
     stop = False
+    reused = 0
+    last = None
     for appid in ids:
-        if stop or time.monotonic()-started > 420:
+        if appid in previous:
+            rows.append({"appid":appid, "followers":previous[appid]})
+            reused += 1
+            continue
+        if stop or time.monotonic()-started > 850:
             break
-        if rows:
-            time.sleep(1)
+        if last is not None:
+            time.sleep(max(0, last + 4 - time.monotonic()))
         for attempt in range(2):
+            last = time.monotonic()
             try:
                 count = followers(appid)
                 rows.append({"appid":appid, "followers":count})
@@ -103,10 +126,10 @@ def collect(ids):
             except HTTPError as error:
                 reason = f"http_{error.code}"
                 events[reason] += 1
-                delay = cooldown(error.headers.get("Retry-After"))
+                delay = max(90, cooldown(error.headers.get("Retry-After")))
                 error.close()
                 if error.code == 429:
-                    if attempt == 0 and delay <= 120 and time.monotonic()-started+delay < 420:
+                    if attempt == 0 and delay <= 300 and time.monotonic()-started+delay < 850:
                         print(f"Steam Community returned 429. Waiting {delay:.1f}s before retry.")
                         time.sleep(delay)
                         continue
@@ -124,13 +147,19 @@ def collect(ids):
             break
         if len(rows) <= 3 or len(rows)%10 == 0 or stop:
             print(f"{len(rows)}/{len(ids)} games", dict(events))
-    return {"requested":len(ids), "attempted":len(rows), "readings":events["ok"],
+    return {"requested":len(ids), "attempted":len(rows)-reused, "reused":reused, "readings":events["ok"]+reused,
             "unattempted":len(ids)-len(rows), "responses":dict(events),
             "seconds":round(time.monotonic()-started, 2)}, rows
 
 
 def main():
-    summary, rows = collect(sample())
+    previous = {}
+    source = Path("previous/steam-followers.json")
+    if source.exists():
+        for row in json.loads(source.read_text())["games"]:
+            if type(row.get("followers")) is int and row["followers"] >= 0:
+                previous[row["appid"]] = row["followers"]
+    summary, rows = collect(sample(), previous)
     print(json.dumps(summary))
     Path("steam-followers.json").write_text(json.dumps({"summary":summary, "games":rows}, indent=2))
     if os.getenv("GITHUB_STEP_SUMMARY"):

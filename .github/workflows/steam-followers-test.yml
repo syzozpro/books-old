@@ -8,10 +8,11 @@ on:
       - .github/workflows/steam-followers-test.yml
 permissions:
   contents: read
+  actions: read
 jobs:
   sample:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,6 +20,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Reuse confirmed counts only on the immediate follow-up to the first group search
+        if: github.event.before == '866de57c41beaace47eb0f8db97758a82d3a9b80'
+        uses: actions/download-artifact@v4
+        with:
+          name: steam-followers
+          path: previous
+          run-id: 52724295614
+          github-token: ${{ github.token }}
       - name: Test follower counts for 100 Steam games
         run: python -u -m diagnostics.steam_followers
       - uses: actions/upload-artifact@v4
