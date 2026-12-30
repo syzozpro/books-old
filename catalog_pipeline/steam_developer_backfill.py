@@ -160,10 +160,14 @@ def run(cycle, slot, target='developers'):
         print(wire({'phase': 'steam_' + target, 'slot': slot, **stats}), flush=True)
 
 
-if __name__ == '__main__':
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--cycle', type=int, required=True)
     parser.add_argument('--slot', type=int, required=True)
-    args = parser.parse_args()
     parser.add_argument('--target', choices=['developers','games'], default='developers')
+    args = parser.parse_args(argv)
     run(args.cycle, args.slot, args.target)
+
+
+if __name__ == '__main__':
+    main()

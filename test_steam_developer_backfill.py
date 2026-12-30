@@ -27,6 +27,12 @@ def item(appid, clan):
 
 
 class DeveloperBackfillTests(unittest.TestCase):
+    def test_workflow_targets(self):
+        for target in ('developers', 'games'):
+            with patch.object(job, 'run') as run:
+                job.main(['--cycle','199','--slot','0','--target',target])
+                run.assert_called_once_with(199, 0, target)
+
     def test_gap_fill_skips_new_batches_on_pause_and_keeps_zero(self):
         source = Mock()
         source.paused.side_effect = [False, True]
