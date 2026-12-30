@@ -1,15 +1,16 @@
 """Read only the game group's aggregate member count. Never save member IDs."""
 import json
 import os
+import re
 import time
 from collections import Counter
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
+from http.cookiejar import CookieJar
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
-from xml.etree import ElementTree as ET
+from urllib.parse import urlencode
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 import steam_rankings
 
@@ -26,37 +27,50 @@ def sample():
     raise ValueError("Insufficient distinct Steam apps")
 
 
-def read_count(stream):
-    # Stop at the metadata, before the members list.
-    parser = ET.XMLPullParser(["start", "end"])
-    path = []
-    for _ in range(64):
-        chunk = stream.read(1024)
-        if not chunk:
-            break
-        parser.feed(chunk)
-        for event, element in parser.read_events():
-            if event == "start":
-                path.append(element.tag)
-                if path[0] != "memberList" or element.tag == "members":
-                    raise ValueError("missing_count")
-            else:
-                if path in (["memberList", "memberCount"], ["memberList", "groupDetails", "memberCount"]):
-                    value = (element.text or "").strip()
-                    if not value.isascii() or not value.isdecimal():
-                        raise ValueError("invalid_count")
-                    return int(value)
-                path.pop()
-    raise ValueError("missing_count")
+SEARCH = "https://steamcommunity.com/search/groups/"
+HEADERS = {"User-Agent": "SyzozCatalog/2.0", "Accept-Language": "en-US,en;q=0.9"}
 
 
-def followers(appid):
-    url = f"https://steamcommunity.com/games/{int(appid)}/memberslistxml/?xml=1"
-    with urlopen(Request(url, headers={"User-Agent":"SyzozCatalog/2.0"}), timeout=12) as response:
-        target = urlsplit(response.url)
-        if target.hostname != "steamcommunity.com" or target.scheme != "https" or "memberslistxml" not in target.path:
-            raise ValueError("unexpected_redirect")
-        return read_count(response)
+class MissingCount(ValueError):
+    pass
+
+
+def read_count(data, appid):
+    if data.get("success") != 1 or data.get("search_filter") != "groups":
+        raise MissingCount("search_error")
+    if str(data.get("search_text")) != str(appid):
+        raise MissingCount("wrong_query")
+    matches = []
+    for row in data.get("html", "").split('class="search_row group">')[1:]:
+        if "search_gamegroup_avatar_holder" not in row:
+            continue
+        link = re.search(r'<a class="searchPersonaName" href="https://steamcommunity\.com/app/(\d+)/?"', row)
+        if not link or link[1] != str(appid):
+            continue
+        count = re.search(r'>([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)</span>\s+members? in this group\b', row)
+        if not count:
+            raise MissingCount("missing_count")
+        matches.append(int(count[1].replace(",", "")))
+    if len(matches) != 1:
+        raise MissingCount("ambiguous" if matches else "no_exact_hub")
+    return matches[0]
+
+
+def game_search():
+    browser = build_opener(HTTPCookieProcessor(CookieJar()))
+    with browser.open(Request(SEARCH, headers=HEADERS), timeout=12) as response:
+        match = re.search(rb'g_sessionID\s*=\s*"([a-zA-Z0-9]+)"', response.read(500_000))
+    if not match:
+        raise MissingCount("no_anonymous_session")
+
+    def followers(appid):
+        params = urlencode({"text": str(appid), "filter": "groups", "sessionid": match[1],
+                            "steamid_user": "", "page": 1})
+        request = Request("https://steamcommunity.com/search/SearchCommunityAjax?" + params,
+                          headers={**HEADERS, "Referer": SEARCH, "X-Requested-With": "XMLHttpRequest"})
+        with browser.open(request, timeout=12) as response:
+            return read_count(json.loads(response.read(1_000_000)), appid)
+    return followers
 
 
 def cooldown(header):
@@ -73,6 +87,7 @@ def cooldown(header):
 def collect(ids):
     rows, events = [], Counter()
     started = time.monotonic()
+    followers = game_search()
     stop = False
     for appid in ids:
         if stop or time.monotonic()-started > 420:
@@ -98,10 +113,14 @@ def collect(ids):
                     stop = True
                 elif error.code == 403:
                     stop = True
-            except (ValueError, ET.ParseError, OSError, HTTPException) as error:
+            except MissingCount as error:
+                reason = str(error)
+                events[reason] += 1
+            except (ValueError, OSError, HTTPException) as error:
                 reason = type(error).__name__
                 events[reason] += 1
             rows.append({"appid":appid, "followers":None, "error":reason})
+            print("No confirmed count", appid, reason)
             break
         if len(rows) <= 3 or len(rows)%10 == 0 or stop:
             print(f"{len(rows)}/{len(ids)} games", dict(events))
