@@ -6,6 +6,7 @@ from http.client import HTTPException
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from .steam_fields import normalize, timestamp, store_json_fields, store_detail_json
+from .steam_developers import developer_rows
 from steam_releases import review_fields
 
 DATA_REQUEST = {'include_release': True, 'include_basic_info': True,
@@ -84,7 +85,7 @@ def _has_demo(appid, item):
     return None
 
 
-def listing_record(appid, item, checked_at, tag_names):
+def verified_game_name(appid, item, checked_at):
     if type(appid) is not int or not 1 <= appid <= 2**32-1 or type(checked_at) is not int or checked_at < 1:
         raise ValueError('Invalid identity/time')
     if not isinstance(item, dict) or type(item.get('success')) is not int or item['success'] != 1:
@@ -99,6 +100,11 @@ def listing_record(appid, item, checked_at, tag_names):
     platforms = item.get('platforms')
     if not isinstance(platforms, dict) or platforms.get('windows') is not True:
         raise ValueError('Windows support not verified')
+    return name
+
+
+def listing_record(appid, item, checked_at, tag_names):
+    name = verified_game_name(appid, item, checked_at)
     row = normalize(appid, {'common': {'name': name, 'type': 'game', 'oslist': 'windows'}})
     # normalize has legacy defaults; missing provider fields must not erase values.
     row = {k: v for k, v in row.items() if v is not None and k not in ('icon', 'developer', 'coming_soon')}
@@ -229,6 +235,9 @@ def listing_record(appid, item, checked_at, tag_names):
         supplied = sum(len(item['trailers'].get(kind, [])) for kind in ('highlights', 'other_trailers'))
         if len(detail['trailers']) != supplied:
             detail.pop('trailers', None)
+    linked = developer_rows(item)
+    if linked:
+        row['steam_developers'] = linked
     return row, detail
 
 
@@ -256,11 +265,11 @@ def confirm_listing_identity_fields(appid, timeout):
         return {}
 
 
-def fetch_items(appids, timeout=30):
+def fetch_items(appids, timeout=30, *, data_request=DATA_REQUEST):
     if not appids or len(appids) > 50 or len(set(appids)) != len(appids) or any(type(i) is not int or not 1 <= i <= 2**32-1 for i in appids):
         raise ValueError('Expected 1–50 unique AppIDs')
     deadline = time.monotonic() + timeout
-    payload = {'ids': [{'appid': i} for i in appids], 'context': {'language': 'english', 'country_code': 'US'}, 'data_request': DATA_REQUEST}
+    payload = {'ids': [{'appid': i} for i in appids], 'context': {'language': 'english', 'country_code': 'US'}, 'data_request': data_request}
     url = 'https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?' + urlencode({'input_json': json.dumps(payload)})
     with urlopen(Request(url, headers={'User-Agent': 'SyzozCatalog/2.0'}), timeout=timeout) as response:
         raw = response.read(12_000_001)

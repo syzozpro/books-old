@@ -7,14 +7,16 @@ from .steam import query_page, fetch_items, listing_record, neutral_listing_issu
 from .worker import PendingWork, BudgetExhausted
 from .steam_enrichment import apply_listing_status
 from .steam_followers import observe_followers
+from .steam_developers import observe_developers
 
 
 class SteamDiscovery(PlayDiscovery):
-    def __init__(self, cycle, rpc, tag_names=None, free_status=None, followers=None, **kwargs):
+    def __init__(self, cycle, rpc, tag_names=None, free_status=None, followers=None, developers=None, **kwargs):
         super().__init__(cycle, rpc, **kwargs)
         self.tag_names = tag_names or {}
         self.free_status = free_status
         self.followers = followers
+        self.developers = developers
 
     def call(self, action, deadline, **fields):
         return self.worker.request({'schema': 2, 'cycle': self.cycle, 'provider': 'steam',
@@ -104,7 +106,8 @@ class SteamDiscovery(PlayDiscovery):
         if needed:
             raise PendingWork(f'{len(needed)} Steam discovery identities unresolved: '+', '.join(needed))
         budget = deadline-self.worker.clock()-15
-        with observe_followers(self.followers, rows.values(), budget):
+        with (observe_followers(self.followers, rows.values(), budget),
+              observe_developers(self.developers, rows.values(), budget)):
             if self.free_status is not None and rows and budget > 0:
                 requested = [row['appid'] for row in rows.values()]
                 flags = self.free_status.fetch(requested, timeout=min(10, budget))

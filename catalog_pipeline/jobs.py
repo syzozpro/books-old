@@ -1,6 +1,6 @@
 """GitHub job entry points for the two provider workflows."""
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from collections import deque
 import json
 import os
@@ -19,6 +19,7 @@ from .steam_worker import SteamWorker
 from .steam_enrichment import ListingStatus
 from .steam_free import store_listing_status
 from .steam_followers import GameFollowers
+from .steam_developers import GameDevelopers
 from .steam_fields import parse_store_tags
 from .rankings import database_snapshots
 
@@ -32,8 +33,9 @@ def steam_sources(provider):
     if provider != 'steam':
         yield {}
         return
-    with ListingStatus(store_listing_status) as free_status, closing(GameFollowers()) as followers:
-        yield {'free_status': free_status, 'followers': followers}
+    with (ListingStatus(store_listing_status) as free_status, GameFollowers() as followers,
+          GameDevelopers() as developers):
+        yield {'free_status':free_status, 'followers':followers, 'developers':developers}
 
 
 def provenance():

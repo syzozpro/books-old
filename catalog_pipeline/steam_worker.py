@@ -6,19 +6,22 @@ from .worker import Worker
 from .steam import fetch_items, listing_record, neutral_listing_issue
 from .steam_enrichment import BUILD_FIELDS, apply_listing_status
 from .steam_followers import observe_followers
+from .steam_developers import observe_developers
 
 
 class SteamWorker(Worker):
     provider = 'steam'
     wait_for_leases = True
 
-    def __init__(self, cycle, rpc, tag_names=None, fetch_items_fn=fetch_items, builds=None, engines_fn=None, free_status=None, followers=None, **kwargs):
+    def __init__(self, cycle, rpc, tag_names=None, fetch_items_fn=fetch_items, builds=None,
+                 engines_fn=None, free_status=None, followers=None, developers=None, **kwargs):
         self.tag_names = tag_names or {}
         self.fetch_items = fetch_items_fn
         self.builds = builds
         self.engines_fn = engines_fn
         self.free_status = free_status
         self.followers = followers
+        self.developers = developers
         super().__init__(cycle, rpc, fetch=self.fetch_steam, **kwargs)
 
     def validate_packages(self, packages):
@@ -49,8 +52,10 @@ class SteamWorker(Worker):
     def enrich_records(self, records, deadline):
         if not records or deadline-self.clock() < 35:
             return records
-        rows = (item['row'] for item in records.values())
-        with observe_followers(self.followers, rows, deadline-self.clock()-15):
+        rows = [item['row'] for item in records.values()]
+        budget = deadline-self.clock()-15
+        with (observe_followers(self.followers, rows, budget),
+              observe_developers(self.developers, rows, budget)):
             return self._enrich_listings(records, deadline)
 
     def _enrich_listings(self, records, deadline):

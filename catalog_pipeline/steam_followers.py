@@ -1,4 +1,4 @@
-"""Optional game follower counts from Steam Community's official game groups."""
+"""Bounded Steam follower requests and official game group observations."""
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from email.utils import parsedate_to_datetime
@@ -17,12 +17,18 @@ def game_count(appid, data):
     return count if type(count) is int and 0 <= count < 2**32 else None
 
 
-class GameFollowers:
-    """Refresh and discovery share one pool and one cooldown per GitHub worker."""
+class FollowerSource:
+    """Share one pool and cooldown per endpoint across refresh and discovery."""
     def __init__(self):
-        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='steam-followers')
+        self.pool = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix=self.phase)
         self.lock = threading.Lock()
         self.retry_at = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
@@ -41,15 +47,15 @@ class GameFollowers:
                 pass
         with self.lock:
             self.retry_at = max(self.retry_at, time.monotonic() + delay)
-        print(json.dumps({'phase':'steam_followers', 'http_status':status, 'status':'paused'}), flush=True)
+        print(json.dumps({'phase':self.phase, 'http_status':status, 'status':'paused'}), flush=True)
 
-    def read(self, appid, deadline):
+    def read(self, identity, deadline):
         remaining = deadline - time.monotonic()
         if remaining <= 0 or self.paused():
             return None
-        # Make one direct request. Redirects and HTML cannot prove group ownership.
-        path = f'/ogg/{appid}/ajaxgetvanityandclanid/'
-        with closing(HTTPSConnection('steamcommunity.com', timeout=min(6, remaining))) as connection:
+        # Make one direct request. Redirects and HTML cannot prove identity.
+        path = self.path.format(identity)
+        with closing(HTTPSConnection(self.host, timeout=min(6, remaining))) as connection:
             connection.request('GET', path, headers={'User-Agent':'SyzozCatalog/2.0',
                                                      'X-Requested-With':'XMLHttpRequest'})
             with connection.getresponse() as response:
@@ -63,9 +69,48 @@ class GameFollowers:
                     return None
         if len(raw) > 100_000 or time.monotonic() > deadline:
             return None
-        count = game_count(appid, json.loads(raw))
+        count = self.parse(identity, json.loads(raw))
         if count is not None:
             return count, int(time.time())
+
+    @contextmanager
+    def batch(self, identities, timeout):
+        """Overlap listing work. Results become available on context exit."""
+        deadline = time.monotonic() + min(15, timeout)
+        pending, results = {}, {}
+        try:
+            for identity in identities:
+                if len(pending) >= 100 or self.paused() or time.monotonic() >= deadline:
+                    break
+                try:
+                    future = self.pool.submit(self.read, identity, deadline)
+                except (RuntimeError, OSError):
+                    # Thread exhaustion must not prevent the primary listing submission.
+                    break
+                pending[future] = identity
+            yield results
+            completed, _ = wait(pending, timeout=max(0, deadline - time.monotonic()))
+            for future in completed:
+                try:
+                    result = future.result()
+                except (OSError, HTTPException, ValueError, RuntimeError):
+                    continue
+                if result is not None:
+                    results[pending[future]] = result
+            if pending:
+                print(json.dumps({'phase':self.phase, 'requested':len(pending),
+                                  'observed':len(results), 'missing_values':'preserved'}), flush=True)
+        finally:
+            for future in pending:
+                future.cancel()
+
+
+class GameFollowers(FollowerSource):
+    workers = 4
+    phase = 'steam_followers'
+    host = 'steamcommunity.com'
+    path = '/ogg/{}/ajaxgetvanityandclanid/'
+    parse = staticmethod(game_count)
 
 
 @contextmanager
@@ -74,33 +119,8 @@ def observe_followers(source, rows, timeout):
     if source is None or timeout <= 0 or source.paused():
         yield
         return
-    deadline = time.monotonic() + min(15, timeout)
-    pending = {}
-    try:
-        for row in rows:
-            if source.paused():
-                break
-            try:
-                future = source.pool.submit(source.read, row['appid'], deadline)
-            except (RuntimeError, OSError):
-                # Thread exhaustion must not prevent the primary listing submission.
-                break
-            pending[future] = row
+    by_id = {row['appid']:row for row in rows}
+    with source.batch(by_id, timeout) as results:
         yield
-        completed, _ = wait(pending, timeout=max(0, deadline - time.monotonic()))
-        observed = 0
-        for future in completed:
-            try:
-                result = future.result()
-            except (OSError, HTTPException, ValueError, RuntimeError):
-                continue
-            if result is not None:
-                count, checked_at = result
-                pending[future].update(followers=count, followers_checked_at=checked_at)
-                observed += 1
-        if pending:
-            print(json.dumps({'phase':'steam_followers', 'requested':len(pending),
-                              'observed':observed, 'missing_values':'preserved'}), flush=True)
-    finally:
-        for future in pending:
-            future.cancel()
+    for appid, (count, checked_at) in results.items():
+        by_id[appid].update(followers=count, followers_checked_at=checked_at)
